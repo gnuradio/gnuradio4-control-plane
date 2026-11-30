@@ -183,7 +183,7 @@ Session responses include `id`, `name`, `state`, `created_at`, `updated_at`, and
 
 Each successful session start or restart returns a new `execution_id`, retained with the run’s completion reason after it ends. Final block settings are copied without a byte cap after stop hooks finish, so settings remain readable while the runtime releases the blocks. A failed start or restart clears `execution_id`; it no longer names the previous run’s settings.
 
-Each read of a running session checks its run. The last error a block reported becomes `last_error`. A graph that finished reads `stopped`, and a graph that failed reads `error` with the run's error. Starting, stopping, restarting or deleting a session whose run already ended succeeds. A stop cancels the run: it does not wait for the blocks to process the samples already in the graph. A stop of a run that failed answers with the session in `error` and the run's error. A stop that fails leaves the session in `error`, and a second stop answers the session as it stands.
+Each read of a running session checks its run. The last error a block reported becomes `last_error`. A graph that finished reads `stopped`, and a graph that failed reads `error` with the run's error. Starting, stopping, restarting or deleting a session whose run already ended succeeds. A stop cancels the run: it does not wait for the blocks to process the samples already in the graph. A stop of a run that failed answers with the session in `error` and the run's error. A stop that fails leaves the session in `error`, and a second stop answers the session as it stands. A start or a restart answers 409 with the error code `settings_refused` when GNU Radio 4 refuses a value or an undeclared parameter of the graph while it builds the graph, or refuses a block's setting as the graph starts. The answer names each such key as `<unique name>.<key>` with its reason, by the block's unique name. An entry that names no key, such as a block's check that refuses the graph's values as a whole, reads `<unique name>: <reason>`. No run is left, and the session reads `error`. Every other failed start or restart answers 500.
 
 ## Runtime Stream Descriptors
 
@@ -227,7 +227,7 @@ curl -X POST http://127.0.0.1:8080/sessions/<id>/blocks/src0/settings \
   -d '{"frequency":1250.0,"amplitude":0.5}'
 ```
 
-Both modes stage the values on the block, which applies them at its next work call. `applied_via` names the mode, `staged_settings` by default and `settings` for `mode=immediate`:
+Both modes stage the values on the block, which applies them at its next work call. A value the block refuses as the patch is checked, by its type, its limits or the block's own check, is answered at once with 400 naming the key. A success means the values were accepted, not yet applied: a value whose apply fails later leaves every setting of that apply as it was, with no later report, so a client that needs to know reads the settings back. `applied_via` names the mode, `staged_settings` by default and `settings` for `mode=immediate`:
 
 ```bash
 curl -X POST 'http://127.0.0.1:8080/sessions/<id>/blocks/src0/settings?mode=immediate' \

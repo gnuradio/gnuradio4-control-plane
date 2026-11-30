@@ -559,9 +559,8 @@ std::vector<domain::BlockPortDescriptor> to_ports(gr::BlockModel::DynamicPorts& 
 
 std::vector<domain::BlockParameterDescriptor> to_parameters(gr::BlockModel& block) {
     std::vector<domain::BlockParameterDescriptor> descriptors;
-    (void)block.settings().applyStagedParameters();
-    const auto settings = block.settings().get();
-    const auto  writable         = block.settings().writableMembers();
+    const auto settings = gr::settings::heldValues(block.get());
+    const auto  writable         = block.writableMembers();
     const auto& meta_information = block.metaInformation();
     descriptors.reserve(settings.size());
     for (const auto& [name, value] : settings) {
@@ -599,7 +598,8 @@ domain::BlockDescriptor reflect_block(gr::PluginLoader& loader, const std::strin
         throw CatalogLoadError("failed to instantiate GNU Radio 4 block for catalog: " + id);
     }
 
-    block->settings().init();
+    // An empty check initializes the settings, which writes the metadata the catalog reads.
+    (void)block->check({});
     auto parameters = to_parameters(*block);
     const auto summary = block_summary(*block);
     return {

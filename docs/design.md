@@ -63,6 +63,7 @@ Lifecycle rules:
 - `start`, `stop`, `restart` and `remove` read the run first. A run that ended by itself is recorded before the action.
 - every read of a running session observes its run. The last error a block reported becomes `last_error`. A run that ended by itself moves the session to `stopped`, or to `error` with the run's error. The ended run is destroyed after the service releases its lock.
 - runtime failures are recorded on the session as `error` with `last_error`, then surfaced as application errors.
+- a `start` or `restart` that stops on a setting, a value or an undeclared parameter that core refuses while it builds the graph or one that it refuses as the graph starts, is a start-settings error, answered 409 with the error code `settings_refused` and each such key as `<unique name>.<key>` with its reason, by the block's unique name. An entry that names no key, such as a block's check that refuses the graph's values as a whole, reads `<unique name>: <reason>`. No run is left. Every other failed start or restart is a runtime error, answered 500.
 
 Business rules belong in `SessionService` or the specific application service responsible for the feature. They do not belong in route handlers or the CLI.
 
@@ -226,7 +227,7 @@ Do not introduce public stream, websocket, SSE, diagnostics, or history surfaces
 
 ## Error Handling
 
-Application services raise typed errors for validation, not-found, invalid-state, runtime, catalog, and scheduler-catalog failures. The HTTP layer maps those errors into stable JSON error responses.
+Application services raise typed errors for validation, not-found, invalid-state, runtime, start-settings, catalog, and scheduler-catalog failures. The HTTP layer maps those errors into stable JSON error responses.
 
 Route handlers should not inspect exception internals beyond this mapping. Application services should provide messages that are useful to operators while preserving the narrow API contract.
 

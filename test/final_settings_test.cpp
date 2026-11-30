@@ -7,9 +7,9 @@ struct SnapshotBlock {
     bool fails;
     std::string_view name() const { return "alias"; }
     std::string_view typeName() const { return "test::Block"; }
-    gr::property_map get() const {
+    std::expected<gr::settings::Values, gr::settings::Rejected> get() const {
         if (fails) throw std::runtime_error("capture refused");
-        return {{"value", 42}};
+        return gr::settings::Values{{"value", gr::settings::Value{.value = 42}}};
     }
 };
 
