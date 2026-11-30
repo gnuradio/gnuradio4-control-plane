@@ -183,7 +183,7 @@ std::string continuous_graph_yaml() {
       name: "src0"
       sample_rate: 1000.0
       chunk_size: 32
-      signal_type: "Sin"
+      signal_type: "sin"
       tone_frequency: 25.0
       amplitude: 1.0
       offset: 0.0
@@ -249,7 +249,7 @@ std::string compatibility_studio_http_series_graph_yaml() {
       name: "src0"
       sample_rate: 1000.0
       chunk_size: 32
-      signal_type: "Sin"
+      signal_type: "sin"
       tone_frequency: 25.0
       amplitude: 1.0
       offset: 0.0
@@ -275,7 +275,7 @@ std::string compatibility_studio_http_waterfall_graph_yaml() {
       name: "src0"
       sample_rate: 1000.0
       chunk_size: 32
-      signal_type: "Sin"
+      signal_type: "sin"
       tone_frequency: 25.0
       amplitude: 1.0
       offset: 0.0
@@ -382,6 +382,24 @@ TEST_F(Gr4RuntimeManagerTest, LegacyMinimalGraphShapeIsNormalizedBeforePrepare) 
     EXPECT_NO_THROW(runtime_.destroy(session));
 }
 
+// A block entry that gives its name at block level, beside its type, loads under that name.
+TEST_F(Gr4RuntimeManagerTest, BlockLevelNameOfAnEntryNamesTheBlock) {
+    auto session = make_session("runtime_block_level_name", R"(blocks:
+  - block: "gr::blocks::basic::NullSource<float32>"
+    name: "src0"
+  - block: "gr::blocks::basic::NullSink<float32>"
+    name: "sink0"
+connections:
+  - ["src0", 0, "sink0", 0]
+)");
+
+    ASSERT_NO_THROW(runtime_.prepare(session));
+    ASSERT_NO_THROW(runtime_.start(session));
+    EXPECT_NO_THROW((void)runtime_.get_block_settings(session, "src0"));
+    EXPECT_NO_THROW(runtime_.stop(session));
+    EXPECT_NO_THROW(runtime_.destroy(session));
+}
+
 TEST_F(Gr4RuntimeManagerTest, CompatibilityStudioInlineGraphShapeIsNormalizedBeforePrepare) {
     auto session = make_session("runtime_studio_graph", studio_inline_graph_yaml());
 
@@ -430,7 +448,7 @@ TEST_F(Gr4RuntimeManagerTest, CompatibilityStudioBlockNameResolvesForSettingsRou
       name: "gr__basic__SignalGenerator_float32__1"
       sample_rate: 1000.0
       chunk_size: 32
-      signal_type: "Sin"
+      signal_type: "sin"
       tone_frequency: 25.0
       amplitude: 1.0
       offset: 0.0
@@ -1186,7 +1204,7 @@ connections:
     } catch (const std::runtime_error& error) {
         const std::string message = error.what();
         EXPECT_NE(message.find("prepare failed"), std::string::npos) << message;
-        EXPECT_NE(message.find("plain0"), std::string::npos) << message;
+        EXPECT_NE(message.find("gr::blocks::basic::NullSink<float32>#"), std::string::npos) << message;
     }
     runtime_.destroy(session);
 }
@@ -1239,9 +1257,9 @@ connections:
 }
 
 TEST_F(Gr4RuntimeManagerTest, SchedulerAliasesResolveToCoreSchedulers) {
-    EXPECT_EQ(gr4cp::runtime::core_scheduler_type("gr::scheduler::SimpleSingle"), "gr::scheduler::Simple<singleThreaded>");
-    EXPECT_EQ(gr4cp::runtime::core_scheduler_type("gr::scheduler::SimpleMulti"), "gr::scheduler::Simple<multiThreaded>");
-    EXPECT_EQ(gr4cp::runtime::core_scheduler_type("gr::scheduler::Simple<multiThreaded>"), "gr::scheduler::Simple<multiThreaded>");
+    EXPECT_EQ(gr4cp::runtime::core_scheduler_type("gr::scheduler::SimpleSingle"), "gr::scheduler::Simple<single_threaded>");
+    EXPECT_EQ(gr4cp::runtime::core_scheduler_type("gr::scheduler::SimpleMulti"), "gr::scheduler::Simple<multi_threaded>");
+    EXPECT_EQ(gr4cp::runtime::core_scheduler_type("gr::scheduler::Simple<multi_threaded>"), "gr::scheduler::Simple<multi_threaded>");
 
     const auto loader = gr4cp::test::plugin_loader();
     const auto available = loader->availableSchedulers();
