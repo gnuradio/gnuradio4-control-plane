@@ -15,6 +15,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <regex>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -384,7 +385,7 @@ std::string compatibility_studio_http_poll_graph() {
       name: "src0"
       sample_rate: 1000.0
       chunk_size: 32
-      signal_type: "Sin"
+      signal_type: "sin"
       tone_frequency: 25.0
       amplitude: 1.0
       offset: 0.0
@@ -1611,9 +1612,151 @@ connections:
     EXPECT_EQ(final_settings["n_samples"], 64) << final_settings.dump();
 }
 
+// A server over a runtime that loads no plugin: its loader holds the test blocks, and the cases' graphs hold only
+// those.
+class TestBlockHttpTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        gr4cp::test::register_test_blocks();
+        port = server.bind_to_any_port("127.0.0.1");
+        ASSERT_GT(port, 0);
+        server_thread = std::jthread([this] { server.listen_after_bind(); });
+        client = std::make_unique<httplib::Client>("127.0.0.1", port);
+    }
+
+    void TearDown() override {
+        server.stop();
+        if (server_thread.joinable()) {
+            server_thread.join();
+        }
+    }
+
+    static nlohmann::json parse_json(const httplib::Result& response) {
+        EXPECT_TRUE(response);
+        return nlohmann::json::parse(response->body);
+    }
+
+    nlohmann::json create_session_with_graph(const std::string& grc) {
+        const auto response = client->Post("/sessions",
+                                           (R"({"name":"demo","grc":)" + nlohmann::json(grc).dump() + "}").c_str(),
+                                           "application/json");
+        EXPECT_TRUE(response);
+        EXPECT_EQ(response->status, 201);
+        return parse_json(response);
+    }
+
+    // Returns `text` with the number in each unique name, `<type>#<number>`, written as `N`: core numbers the blocks of
+    // a type in the order the process builds them.
+    static std::string unique_numbers_masked(const std::string& text) {
+        return std::regex_replace(text, std::regex("#[0-9]+"), "#N");
+    }
+
+    gr4cp::storage::InMemorySessionRepository repository;
+    gr4cp::runtime::Gr4RuntimeManager runtime_manager{std::make_shared<gr::PluginLoader>(
+        gr::globalBlockRegistry(), gr::globalSchedulerRegistry(), std::vector<std::string>{})};
+    TestBlockCatalogProvider block_catalog_provider;
+    TestSchedulerCatalogProvider scheduler_catalog_provider;
+    gr4cp::app::SessionService service{repository, runtime_manager};
+    gr4cp::app::SessionStreamService session_stream_service;
+    gr4cp::app::BlockSettingsService block_settings_service{service, runtime_manager};
+    gr4cp::app::BlockCatalogService block_catalog_service{block_catalog_provider};
+    gr4cp::app::SchedulerCatalogService scheduler_catalog_service{scheduler_catalog_provider};
+    gr4cp::api::HttpServer server{
+        service, session_stream_service, block_catalog_service, scheduler_catalog_service, block_settings_service};
+    int port = 0;
+    std::jthread server_thread;
+    std::unique_ptr<httplib::Client> client;
+};
+
+// A value outside a setting's range is answered with 400 and the block's refusal, which names the setting and gives
+// the range, and the setting keeps its value.
+TEST_F(TestBlockHttpTest, ValueOutsideTheRangeIsAnsweredWithTheSettingAndTheBlocksReason) {
+    const auto id = create_session_with_graph(R"(blocks:
+  - id: "gr4cp::test::LimitedSource"
+    parameters:
+      name: "lim0"
+  - id: "gr4cp::test::TerminalSettingsSink"
+    parameters:
+      name: "sink0"
+connections:
+  - ["lim0", 0, "sink0", 0]
+)")["id"].get<std::string>();
+    const auto started = client->Post("/sessions/" + id + "/start", "", "application/json");
+    ASSERT_TRUE(started);
+    ASSERT_EQ(started->status, 200) << started->body;
+
+    const auto path = "/sessions/" + id + "/blocks/lim0/settings";
+    const auto refused = client->Post(path, R"({"gain":2.0})", "application/json");
+    ASSERT_TRUE(refused);
+    EXPECT_EQ(refused->status, 400) << refused->body;
+    EXPECT_EQ(nlohmann::json::parse(refused->body)["error"]["message"],
+              "block lim0 refused the settings: gain: out of range [0, 1]: 2")
+        << refused->body;
+
+    const auto read = client->Get(path);
+    ASSERT_TRUE(read);
+    ASSERT_EQ(read->status, 200) << read->body;
+    EXPECT_EQ(nlohmann::json::parse(read->body)["settings"]["gain"], 0.5) << read->body;
+
+    const auto stopped = client->Post("/sessions/" + id + "/stop", "", "application/json");
+    ASSERT_TRUE(stopped);
+    EXPECT_EQ(stopped->status, 200) << stopped->body;
+}
+
+// A start or a restart whose graph holds a value core refuses as it builds the graph is answered 409 with the code
+// `settings_refused` and each refused entry as core keys it: `<unique name>.<key>`, and the unique name alone for a
+// check's refusal that names no setting. The session reads the error. A graph that fails to build with no
+// refused entry, here for a type no plugin has, answers 500.
+TEST_F(TestBlockHttpTest, ValueRefusedAsTheGraphIsBuiltAnswers409WithEachEntry) {
+    const std::vector<std::pair<std::string, std::string>> refusals{
+        {R"(blocks:
+  - id: "gr4cp::test::LimitedSource"
+    parameters:
+      name: "lim0"
+      gain: 2.0
+)",
+         "gr4cp::test::LimitedSource#N.gain: out of range [0, 1]: 2"},
+        {R"(blocks:
+  - id: "gr4cp::test::KeylessRefusalSource"
+    parameters:
+      name: "keyless0"
+      level: 2.0
+)",
+         "gr4cp::test::KeylessRefusalSource#N: above the source's ceiling"},
+    };
+    for (const auto& [grc, entries] : refusals) {
+        const auto id = create_session_with_graph(grc)["id"].get<std::string>();
+        for (const auto* action : {"start", "restart"}) {
+            const auto answered = client->Post("/sessions/" + id + "/" + action, "", "application/json");
+            ASSERT_TRUE(answered);
+            EXPECT_EQ(answered->status, 409) << action << ": " << answered->body;
+            const auto error = nlohmann::json::parse(answered->body)["error"];
+            EXPECT_EQ(error["code"], "settings_refused") << answered->body;
+            EXPECT_EQ(unique_numbers_masked(error["message"].get<std::string>()),
+                      std::format("runtime {} failed for session {}: session {} prepare failed: {}",
+                                  action, id, id, entries))
+                << answered->body;
+
+            const auto read = client->Get("/sessions/" + id);
+            ASSERT_TRUE(read);
+            ASSERT_EQ(read->status, 200) << read->body;
+            const auto session = nlohmann::json::parse(read->body);
+            EXPECT_EQ(session["state"], "error") << read->body;
+            EXPECT_EQ(session["last_error"], error["message"]) << read->body;
+        }
+    }
+
+    const auto id =
+        create_session_with_graph("blocks:\n  - id: \"gr4cp::test::NoSuchBlock\"\n")["id"].get<std::string>();
+    const auto unknown = client->Post("/sessions/" + id + "/start", "", "application/json");
+    ASSERT_TRUE(unknown);
+    EXPECT_EQ(unknown->status, 500) << unknown->body;
+    EXPECT_EQ(nlohmann::json::parse(unknown->body)["error"]["code"], "runtime_error") << unknown->body;
+}
+
 // A patch writes back the decimal strings a read returned, then the values one past them, which no double holds. The
-// reads return each value exactly. The block reads the string as a decimal integer, ignoring surrounding whitespace and
-// a trailing `#` comment. A string it cannot read, or one outside the setting's range, is refused with 400 naming the
+// reads return each value exactly. The block reads the string as a decimal number, ignoring surrounding whitespace. A
+// string it cannot read, or one whose nearest double the setting's type cannot hold, is refused with 400 naming the
 // key, and the settings keep their values.
 TEST_F(RealRuntimeHttpApiTest, SixtyFourBitSettingsTakeTheDecimalStringsTheyReadAs) {
     gr4cp::test::register_test_blocks();
@@ -1671,7 +1814,6 @@ connections:
     const std::vector<std::pair<std::string, std::string>> refusals{
         {"limit", R"({"limit":"-1"})"},
         {"limit", R"({"limit":"18446744073709551616"})"},
-        {"offset", R"({"offset":"-9223372036854775809"})"},
         {"offset", R"({"offset":"12x"})"},
         {"offset", R"({"offset":""})"},
         {"marks", R"({"marks":["1","2.5"]})"},
@@ -1691,6 +1833,148 @@ connections:
     EXPECT_EQ(last["offset"], "-5") << last.dump();
     EXPECT_EQ(last["limit"], next["limit"]) << last.dump();
     EXPECT_EQ(last["marks"], next["marks"]) << last.dump();
+}
+
+// A start that core refuses for a block's setting as the graph starts, here a declared default outside the setting's
+// bounds that the graph does not replace, is answered 409 with the key as `<unique name>.<key>` and core's reason.
+TEST_F(TestBlockHttpTest, StartThatCoreRefusesForASettingAnswers409WithTheKey) {
+    const auto id = create_session_with_graph(R"(blocks:
+  - id: "gr4cp::test::UnboundedDefaultSource"
+    parameters:
+      name: "unbounded0"
+  - id: "gr4cp::test::TerminalSettingsSink"
+    parameters:
+      name: "sink0"
+connections:
+  - ["unbounded0", 0, "sink0", 0]
+)")["id"].get<std::string>();
+    const auto started = client->Post(("/sessions/" + id + "/start").c_str(), "", "application/json");
+    ASSERT_TRUE(started);
+    EXPECT_EQ(started->status, 409) << started->body;
+    EXPECT_EQ(parse_json(started)["error"]["code"], "settings_refused") << started->body;
+    const auto message = parse_json(started)["error"]["message"];
+    ASSERT_TRUE(message.is_string()) << started->body;
+    EXPECT_EQ(unique_numbers_masked(message.get<std::string>()),
+              std::format("runtime start failed for session {}: session {} start failed: "
+                          "gr4cp::test::UnboundedDefaultSource#N.gain: default out of range [0, 1]: 2",
+                          id, id))
+        << started->body;
+}
+
+// Produces zeros until the run stops, and holds `level`. Its start fails a level above 1, as a device limited to 1 would.
+struct LevelCappedAtStartSource : gr::Block<LevelCappedAtStartSource> {
+    gr::PortOut<float> out;
+
+    struct Settings {
+        float level = 0.5F;
+
+        GR_MAKE_REFLECTABLE(Settings, level);
+    } settings;
+
+    GR_MAKE_REFLECTABLE(LevelCappedAtStartSource, out, settings);
+
+    explicit LevelCappedAtStartSource(gr::property_map init = {}) : gr::Block<LevelCappedAtStartSource>(std::move(init)) {}
+
+    void start() {
+        if (settings.level > 1.0F) {
+            this->fail("level", "the device runs a level of 1 at most");
+        }
+    }
+
+    gr::work::Status processBulk(gr::OutputSpanLike auto& outSpan) {
+        std::ranges::fill(outSpan, 0.0F);
+        outSpan.publish(outSpan.size());
+        return gr::work::Status::OK;
+    }
+};
+
+// A start or a restart whose block fails a setting in its start hook is answered 409 `settings_refused` with the key as
+// `<unique name>.<key>`. No run is left: the session reads `error` with no `execution_id`, and its settings read finds
+// no run.
+TEST_F(TestBlockHttpTest, SettingFailedAsTheBlockStartsAnswers409AndLeavesNoRun) {
+    static const bool registered =
+        gr::globalBlockRegistry().insert<LevelCappedAtStartSource>("=gr4cp::test::LevelCappedAtStartSource");
+    ASSERT_TRUE(registered);
+    const auto id = create_session_with_graph(R"(blocks:
+  - id: "gr4cp::test::LevelCappedAtStartSource"
+    parameters:
+      name: "capped0"
+      level: 2.0
+  - id: "gr4cp::test::TerminalSettingsSink"
+    parameters:
+      name: "sink0"
+connections:
+  - ["capped0", 0, "sink0", 0]
+)")["id"].get<std::string>();
+    for (const auto* action : {"start", "restart"}) {
+        const auto answered = client->Post("/sessions/" + id + "/" + action, "", "application/json");
+        ASSERT_TRUE(answered);
+        ASSERT_EQ(answered->status, 409) << action << ": " << answered->body;
+        const auto error = parse_json(answered)["error"];
+        EXPECT_EQ(error["code"], "settings_refused") << answered->body;
+        EXPECT_NE(unique_numbers_masked(error["message"].get<std::string>())
+                      .find("LevelCappedAtStartSource#N.level: "),
+                  std::string::npos)
+            << answered->body;
+
+        const auto read = client->Get("/sessions/" + id);
+        ASSERT_TRUE(read);
+        ASSERT_EQ(read->status, 200) << read->body;
+        const auto session = parse_json(read);
+        EXPECT_EQ(session["state"], "error") << read->body;
+        EXPECT_FALSE(session.contains("execution_id")) << read->body;
+        const auto settings = client->Get("/sessions/" + id + "/blocks/capped0/settings");
+        ASSERT_TRUE(settings);
+        EXPECT_EQ(settings->status, 409) << settings->body;
+    }
+}
+
+// A start that fails for a reason that names no setting, here a block whose start throws, is answered 500. Its text
+// gives the thrown reason.
+TEST_F(TestBlockHttpTest, StartOfABlockWhoseStartThrowsAnswers500) {
+    const auto id = create_session_with_graph(R"(blocks:
+  - id: "gr4cp::test::DevicelessSource"
+    parameters:
+      name: "deviceless0"
+  - id: "gr4cp::test::TerminalSettingsSink"
+    parameters:
+      name: "sink0"
+connections:
+  - ["deviceless0", 0, "sink0", 0]
+)")["id"].get<std::string>();
+    const auto started = client->Post(("/sessions/" + id + "/start").c_str(), "", "application/json");
+    ASSERT_TRUE(started);
+    EXPECT_EQ(started->status, 500) << started->body;
+    EXPECT_EQ(parse_json(started)["error"]["code"], "runtime_error") << started->body;
+    const auto text = parse_json(started)["error"]["message"].get<std::string>();
+    EXPECT_NE(text.find("the source has no device"), std::string::npos) << text;
+
+    const auto read = client->Get(("/sessions/" + id).c_str());
+    ASSERT_TRUE(read);
+    ASSERT_EQ(read->status, 200) << read->body;
+    EXPECT_EQ(parse_json(read)["state"], "error") << read->body;
+}
+
+// A start whose graph gives a block a parameter it does not declare is answered 409 with the entry
+// `<unique name>.<key>`.
+TEST_F(TestBlockHttpTest, UndeclaredParameterOfTheGraphAnswers409WithTheEntry) {
+    const auto id = create_session_with_graph(R"(blocks:
+  - id: "gr4cp::test::LimitedSource"
+    parameters:
+      name: "lim0"
+      gian: 0.5
+)")["id"].get<std::string>();
+    const auto started = client->Post(("/sessions/" + id + "/start").c_str(), "", "application/json");
+    ASSERT_TRUE(started);
+    EXPECT_EQ(started->status, 409) << started->body;
+    EXPECT_EQ(parse_json(started)["error"]["code"], "settings_refused") << started->body;
+    const auto message = parse_json(started)["error"]["message"];
+    ASSERT_TRUE(message.is_string()) << started->body;
+    EXPECT_EQ(unique_numbers_masked(message.get<std::string>()),
+              std::format("runtime start failed for session {}: session {} prepare failed: "
+                          "gr4cp::test::LimitedSource#N.gian: unknown setting",
+                          id, id))
+        << started->body;
 }
 
 // A patch takes the two ends of the signed 64-bit range as JSON numbers, alone and in a list, and the reads return each
@@ -1893,7 +2177,7 @@ TEST_F(RealRuntimeHttpApiTest, DeletedSessionsReturnTheirThreadsAndMemory) {
       name: gen
       sample_rate: !!float32 48000.0
       chunk_size: !!uint32 480
-      signal_type: Sin
+      signal_type: sin
       tone_frequency: !!float32 1000.0
       amplitude: !!float32 1.0
   - id: gr::blocks::math::MultiplyConst<float32>

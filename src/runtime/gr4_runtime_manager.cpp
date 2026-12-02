@@ -59,8 +59,8 @@ std::runtime_error runtime_error(const domain::Session& session, std::string_vie
 }
 
 constexpr std::array<SchedulerAlias, 2> kSchedulerAliases{{
-    {"gr::scheduler::SimpleSingle", "gr::scheduler::Simple<singleThreaded>"},
-    {"gr::scheduler::SimpleMulti", "gr::scheduler::Simple<multiThreaded>"},
+    {"gr::scheduler::SimpleSingle", "gr::scheduler::Simple<single_threaded>"},
+    {"gr::scheduler::SimpleMulti", "gr::scheduler::Simple<multi_threaded>"},
 }};
 
 // Creates the core scheduler type the alias at `Index` names.
@@ -97,7 +97,7 @@ using detail::CapturedBlock;
 template <typename Block>
 std::optional<std::string> settings_name(const Block& block) {
     const auto value = block.get(std::string("name"));
-    return value.has_value() ? value_as_string(*value) : std::nullopt;
+    return value.has_value() ? value_as_string(value->value) : std::nullopt;
 }
 
 template <typename Block>
@@ -173,7 +173,8 @@ Block* resolve_runtime_block(std::map<std::string, Block, std::less<>>& blocks,
 // Converts a double-precision complex patch value to single precision when the block holds a single-precision complex
 // value, and each such element of a list when the block holds a list of them. The framework converts neither complex
 // precision to the other.
-gr::pmt::Value with_held_complex_precision(const gr::pmt::Value& value, const std::optional<gr::pmt::Value>& held) {
+gr::pmt::Value with_held_complex_precision(const gr::pmt::Value& value,
+                                          const std::expected<gr::settings::Value, gr::settings::Rejected>& held) {
     if (!held.has_value()) {
         return value;
     }
@@ -183,11 +184,11 @@ gr::pmt::Value with_held_complex_precision(const gr::pmt::Value& value, const st
         }
         return item;
     };
-    if (held->get_if<std::complex<float>>() != nullptr) {
+    if (held->value.get_if<std::complex<float>>() != nullptr) {
         return narrowed(value);
     }
     const auto* elements = value.get_if<gr::Tensor<gr::pmt::Value>>();
-    if (held->get_if<gr::Tensor<std::complex<float>>>() == nullptr || elements == nullptr) {
+    if (held->value.get_if<gr::Tensor<std::complex<float>>>() == nullptr || elements == nullptr) {
         return value;
     }
     gr::Tensor<gr::pmt::Value> result;
@@ -578,10 +579,26 @@ void Gr4RuntimeManager::start(const domain::Session& session) {
     resources->teardown_error.reset();
     resources->teardown_complete = false;
     resources->lifecycle_phase = LifecyclePhase::Starting;
-    if (const auto started = execution.runtime->start(); !started.has_value()) {
+    const auto started = execution.runtime->start();
+    if (const auto refused = started.has_value() ? detail::failed_keys(*started) : started.error();
+        !started.has_value() || !refused.empty()) {
         resources->lifecycle_phase = LifecyclePhase::Idle;
         resources->teardown_complete = true;
-        throw runtime_error(session, "start", started.error().message);
+        // an entry keyed by a block's unique name refuses the blocks' settings; the scheduler's entry and an entry with an
+        // empty key (an empty handle, a run in progress, a run thread that did not start) are a runtime error
+        const auto failure = runtime_error(session, "start", gr::settings::describeRejected(refused));
+        const auto scheduler = execution.runtime->scheduler().uniqueName();
+        const bool settings_refused = std::ranges::any_of(
+            refused, [&scheduler](const auto& entry) { return !entry.key.empty() && entry.key != scheduler; });
+        if (started.has_value()) {  // a key the start hook failed: the run that started is stopped and dropped
+            execution.runtime->stop();
+            release_stream_bindings_locked(*resources);
+            resources->execution.reset();
+        }
+        if (settings_refused) {
+            throw StartSettingsError(failure.what());
+        }
+        throw failure;
     }
     execution.running = true;
     resources->lifecycle_phase = LifecyclePhase::Running;
@@ -734,8 +751,11 @@ void Gr4RuntimeManager::set_block_settings(const domain::Session& session,
     for (const auto& [key, value] : patch) {
         converted.insert_or_assign(key, with_held_complex_precision(value, block->get(std::string(key))));
     }
-    if (const auto staged = block->setStaged(converted); !staged.has_value()) {
-        throw SettingsRefusedError(std::format("block {} refused the settings: {}", block_target, staged.error().message));
+    // a key that fails as the call applies it is answered as refused
+    const auto staged = block->set(converted, gr::settings::noWait);
+    if (const auto refused = staged.has_value() ? detail::failed_keys(*staged) : staged.error(); !refused.empty()) {
+        throw SettingsRefusedError(
+            std::format("block {} refused the settings: {}", block_target, gr::settings::describeRejected(refused)));
     }
 }
 
@@ -772,7 +792,7 @@ gr::property_map Gr4RuntimeManager::get_block_settings(const domain::Session& se
     if (block == nullptr) {
         throw make_block_not_found_error(source->blocks, block_target);
     }
-    return block->get();
+    return gr::settings::heldValues(block->get());
 }
 
 RunObservation Gr4RuntimeManager::observe(const domain::Session& session) {
@@ -906,6 +926,7 @@ Gr4RuntimeManager::Execution& Gr4RuntimeManager::prepare_locked(const domain::Se
     }
 
     auto execution = std::make_unique<Execution>();
+    bool refused_a_setting = false;  // core refused a value of the graph's blocks as it built them
     try {
         std::map<std::string, gr::property_map, std::less<>> overrides;
         for (const auto& binding : stream_bindings) {
@@ -916,7 +937,10 @@ Gr4RuntimeManager::Execution& Gr4RuntimeManager::prepare_locked(const domain::Se
         }
         auto graph = gr::RuntimeGraph::fromYaml(loader_, normalize_graph_content(session.grc_content, stream_bindings), overrides);
         if (!graph.has_value()) {
-            throw std::runtime_error(graph.error().message);
+            const auto& refused = graph.error().rejected;
+            refused_a_setting = !refused.empty();
+            throw std::runtime_error(refused_a_setting ? gr::settings::describeRejected(refused)
+                                                       : graph.error().message);
         }
         for (auto& block : graph->blocks(gr::RuntimeGraph::Recursive::Yes)) {
             execution->blocks.emplace(std::string(block.uniqueName()), block);
@@ -933,7 +957,11 @@ Gr4RuntimeManager::Execution& Gr4RuntimeManager::prepare_locked(const domain::Se
         for (const auto& binding : stream_bindings) {
             stream_allocator_.release(binding.internal);
         }
-        throw runtime_error(session, "prepare", error.what());
+        const auto failure = runtime_error(session, "prepare", error.what());
+        if (refused_a_setting) {
+            throw StartSettingsError(failure.what());
+        }
+        throw failure;
     }
 
     resources.execution = std::move(execution);
