@@ -70,18 +70,18 @@ jobs:
             cxx_flags: -Wno-error=null-dereference
             linker_flags: ""
             asan_options: ""
-          - name: Ubuntu 26.04 | GCC | Release
+          - name: Ubuntu 26.04 | GCC | Release | x86-64-v3
             blocks_sdk_tag: main-ubuntu-26.04-gcc-release
             cxx: g++
             cmake_build_type: RelWithDebInfo
-            cxx_flags: -Wno-error=null-dereference
+            cxx_flags: -Wno-error=null-dereference -march=x86-64-v3
             linker_flags: ""
             asan_options: ""
-          - name: Ubuntu 26.04 | GCC | Debug
+          - name: Ubuntu 26.04 | GCC | Debug | x86-64-v3
             blocks_sdk_tag: main-ubuntu-26.04-gcc-debug
             cxx: g++
             cmake_build_type: Debug
-            cxx_flags: -Wno-error=null-dereference
+            cxx_flags: -Wno-error=null-dereference -march=x86-64-v3
             linker_flags: ""
             asan_options: ""
           - name: Ubuntu 24.04 | Clang 20 | Release
