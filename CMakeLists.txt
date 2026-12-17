@@ -279,7 +279,7 @@ else()
     add_executable(gr4cp_wasm
         src/wasm_main.cpp
     )
-    set(GR4CP_WASM_BLOCK_LIBRARIES "GrFourierBlocks;GrHttpBlocks;Gr4StudioBlocks;GrBasicBlocks;GrFilterBlocks;GrDigitalBlocks;GrSyncBlocks;GrAnalogBlocks" CACHE STRING
+    set(GR4CP_WASM_BLOCK_LIBRARIES "GrFourierBlocks;GrHttpBlocks;Gr4StudioBlocks;GrBasicBlocks;GrFilterBlocks;GrDigitalBlocks;GrSyncBlocks;GrAnalogBlocks;GrMathBlocks" CACHE STRING
         "gnuradio4 block libraries statically linked into the WASM module")
 
     set(GR4CP_WASM_BLOCK_INCLUDES "")
@@ -298,6 +298,15 @@ else()
         string(APPEND GR4CP_WASM_BLOCK_CALLS
             "    (void)gr::blocklib::init${_gr4cp_block_library}(gr::globalBlockRegistry());\n")
     endforeach()
+
+    if("GrMathBlocks" IN_LIST GR4CP_WASM_BLOCK_LIBRARIES)
+        set(_gr4cp_exprtk_archive
+            "${GR4CP_GNURADIO4_LIB_DIR}/${CMAKE_STATIC_LIBRARY_PREFIX}exprtk${CMAKE_STATIC_LIBRARY_SUFFIX}")
+        if(NOT EXISTS "${_gr4cp_exprtk_archive}")
+            message(FATAL_ERROR "GrMathBlocks requires ${_gr4cp_exprtk_archive}, which does not exist.")
+        endif()
+        target_link_libraries(gr4cp_wasm PRIVATE "${_gr4cp_exprtk_archive}")
+    endif()
 
     configure_file(
         "${CMAKE_CURRENT_SOURCE_DIR}/cmake/wasm_block_registration.hpp.in"
