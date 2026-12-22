@@ -46,6 +46,7 @@ struct BlockParameterDescriptor {
     std::optional<std::string> enum_source;
     std::optional<std::string> ui_hint;
     std::optional<bool> allow_custom_value;
+    std::optional<std::string> unit;
 
     BlockParameterDescriptor() = default;
 

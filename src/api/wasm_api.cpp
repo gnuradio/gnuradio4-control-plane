@@ -83,6 +83,9 @@ Json block_parameter_to_json(const domain::BlockParameterDescriptor& parameter) 
     if (parameter.allow_custom_value.has_value()) {
         body["allow_custom_value"] = *parameter.allow_custom_value;
     }
+    if (parameter.unit.has_value()) {
+        body["unit"] = *parameter.unit;
+    }
 
     return body;
 }

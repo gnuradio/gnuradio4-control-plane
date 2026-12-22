@@ -244,6 +244,14 @@ std::optional<std::string> parameter_enum_type(const gr::property_map& meta, std
     return parameter_meta_string(meta, name, "::enum_type");
 }
 
+std::optional<std::string> parameter_unit(const gr::property_map& meta, std::string_view name) {
+    auto unit = parameter_meta_string(meta, name, "::unit");
+    if (unit.has_value() && unit->empty()) {
+        return std::nullopt;
+    }
+    return unit;
+}
+
 std::optional<std::string> parameter_runtime_mutability(std::string_view name) {
     if (name == "name" || name == "unique_name") {
         return std::string("immutable");
@@ -587,6 +595,7 @@ std::vector<domain::BlockParameterDescriptor> to_parameters(gr::BlockModel& bloc
         }
         descriptor.enum_type = parameter_enum_type(meta_information, name);
         descriptor.ui_hint = parameter_ui_hint(name);
+        descriptor.unit = parameter_unit(meta_information, name);
         descriptors.push_back(std::move(descriptor));
     }
     std::sort(descriptors.begin(), descriptors.end(), [](const auto& left, const auto& right) {
@@ -682,6 +691,9 @@ nlohmann::json to_json(const domain::BlockParameterDescriptor& parameter) {
     }
     if (parameter.allow_custom_value.has_value()) {
         value["allow_custom_value"] = *parameter.allow_custom_value;
+    }
+    if (parameter.unit.has_value()) {
+        value["unit"] = *parameter.unit;
     }
     return value;
 }
@@ -794,6 +806,9 @@ domain::BlockParameterDescriptor parse_parameter_descriptor(const nlohmann::json
     }
     if (const auto it = value.find("allow_custom_value"); it != value.end() && it->is_boolean()) {
         parameter.allow_custom_value = it->get<bool>();
+    }
+    if (const auto it = value.find("unit"); it != value.end() && it->is_string()) {
+        parameter.unit = it->get<std::string>();
     }
     return parameter;
 }
