@@ -1092,7 +1092,7 @@ connections:
 }
 
 // The stream keys of a block that declares only the binding's settings, flat or nested under `stream`, reach none of
-// its settings. The block starts with the keys in its meta_information, and the stream descriptor keeps the id and the
+// its settings or declarations. The session keeps the id and the
 // payload format the graph names.
 TEST_F(Gr4RuntimeManagerTest, StreamKeysReachNoBlockSetting) {
     gr4cp::test::register_test_blocks();
@@ -1104,6 +1104,9 @@ TEST_F(Gr4RuntimeManagerTest, StreamKeysReachNoBlockSetting) {
       sample_rate: 1000.0
       chunk_size: 32
   - id: "gr4cp::test::BoundStreamSink"
+    meta_information:
+      stream_id: "external-annotation"
+      chain: {{mode: iq, taps: true}}
     parameters:
       name: "sink0"
 {}connections:
@@ -1137,20 +1140,11 @@ TEST_F(Gr4RuntimeManagerTest, StreamKeysReachNoBlockSetting) {
         EXPECT_FALSE(settings.at("endpoint").value_or(std::string()).empty()) << form;
 
         runtime_.stop(session);
-        if (std::string_view(form) == "flat") {
-            ASSERT_TRUE(meta_information.contains("stream_id")) << form;
-            EXPECT_EQ(meta_information.at("stream_id").value_or(std::string()), "scope") << form;
-            ASSERT_TRUE(meta_information.contains("payload_format")) << form;
-            EXPECT_EQ(meta_information.at("payload_format").value_or(std::string()), "series-window-json-v1") << form;
-        } else {
-            ASSERT_TRUE(meta_information.contains("stream")) << form;
-            const auto* stream = meta_information.at("stream").get_if<gr::property_map>();
-            ASSERT_NE(stream, nullptr) << form;
-            ASSERT_TRUE(stream->contains("id")) << form;
-            EXPECT_EQ(stream->at("id").value_or(std::string()), "scope") << form;
-            ASSERT_TRUE(stream->contains("payload_format")) << form;
-            EXPECT_EQ(stream->at("payload_format").value_or(std::string()), "series-window-json-v1") << form;
+        for (const auto* key : {"stream", "payload_format"}) {
+            EXPECT_FALSE(meta_information.contains(key)) << form << ": " << key;
         }
+        EXPECT_EQ(meta_information.at("stream_id").value_or(std::string()), "external-annotation");
+        EXPECT_TRUE(meta_information.contains("chain"));
         runtime_.destroy(session);
     }
 }

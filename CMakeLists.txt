@@ -64,12 +64,12 @@ add_library(gr4cp_core
     src/app/scheduler_catalog_service.cpp
     src/app/session_stream_service.cpp
     src/catalog/static_block_catalog_provider.cpp
-    src/domain/block_catalog.cpp
     src/domain/scheduler_catalog.cpp
     src/domain/session.cpp
     src/domain/session_stream.cpp
     src/app/session_service.cpp
     src/runtime/gr4_runtime_manager.cpp
+    src/runtime/settings_json.cpp
     src/runtime/plugin_loader.cpp
     src/runtime/stream_binding_allocator.cpp
     src/runtime/stub_runtime_manager.cpp

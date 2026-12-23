@@ -122,7 +122,7 @@ TEST_F(BlockSettingsServiceTest, GetReturnsJsonObjectFromRuntimeSettings) {
     EXPECT_EQ(result["nested"]["enabled"], true);
 }
 
-TEST_F(BlockSettingsServiceTest, UpdateCarriesArraysElementByElementAndComplexParts) {
+TEST_F(BlockSettingsServiceTest, UpdatePreservesArraysAndObjectsForTypedRuntimeConversion) {
     const auto session = create_session(gr4cp::domain::SessionState::Running);
 
     service.update(session.id,
@@ -137,9 +137,10 @@ TEST_F(BlockSettingsServiceTest, UpdateCarriesArraysElementByElementAndComplexPa
     EXPECT_EQ((*values)[0].value_or(std::int64_t{0}), 1);
     EXPECT_EQ((*values)[1].value_or(0.0), 2.5);
     EXPECT_EQ((*values)[2].value_or(std::string()), "three");
-    const auto* correction = runtime.last_patch.at("correction").get_if<std::complex<double>>();
+    const auto* correction = runtime.last_patch.at("correction").get_if<gr::property_map>();
     ASSERT_NE(correction, nullptr);
-    EXPECT_EQ(*correction, std::complex<double>(1.0, -2.0));
+    EXPECT_EQ(correction->at("real").value_or(0.0), 1.0);
+    EXPECT_EQ(correction->at("imag").value_or(std::int64_t{}), -2);
 }
 
 // A JSON integer reaches the runtime as a signed 64-bit value. The two ends of that range pass whole, alone and in a
