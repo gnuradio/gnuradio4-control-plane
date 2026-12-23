@@ -292,6 +292,12 @@ Only the explicit C++ operation
 It can fail independently of listing. Linux and macOS use a forked worker with a ten-second
 timeout. Windows and WASM contain exceptions in-process. Observation does not start a graph.
 
+For dynamic collections, `count_source` identifies how to interpret the count. With `setting`,
+`size_parameter` names the exact setting that sizes this collection. Several collections can
+share a setting. Optional `min_port_count` and `max_port_count` are inclusive integer bounds.
+With `snapshot`, only the default instance's size is known. With `unknown`, the relationship
+could not be resolved. `current_port_count` is always an observation of the default instance.
+Zero is a valid count. Use the controlling setting's default when no value is supplied for a setting-sized collection.
 The catalog no longer emits `render_port_count`, `handle_name_template`, `ui_hint`
 or `visible`. Categories follow the registered namespace. Clients own grouping and
 display. The session reserves block names for routing.

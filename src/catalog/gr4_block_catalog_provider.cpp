@@ -218,90 +218,29 @@ std::optional<domain::BlockPortCardinalityKind> cardinality_kind_from_string(std
 
 #endif  // GR4CP_REFLECT_IN_WORKER
 
-std::optional<int> port_count_lower_bound(std::string_view parameter_name) {
-    if (parameter_name == "n_inputs" || parameter_name == "n_outputs" || parameter_name == "n_ports") {
-        return 1;
+// Catalog counts are nonnegative ints. Adjust an open integer endpoint only when
+// the inclusive result fits, including an excluded upper bound of INT_MAX + 1.
+std::optional<int> count_value(const gr::property_map& meta, const std::string& key, int open_adjustment = 0) {
+    const auto bound = meta.find(key);
+    if (bound == meta.end() || !bound->second.is_integral()) {
+        return std::nullopt;
     }
-    return std::nullopt;
+    const auto flag = meta.find(key + "_excluded");
+    const bool excluded = flag != meta.end() && flag->second.value_or(false);
+    const int adjustment = excluded ? open_adjustment : 0;
+    std::optional<int> result;
+    gr::pmt::ValueVisitor([&](const auto& value) {
+        using T = std::decay_t<decltype(value)>;
+        if constexpr (std::integral<T> && !std::same_as<T, bool>) {
+            if (std::cmp_greater_equal(value, -adjustment) &&
+                std::cmp_less_equal(value, std::int64_t{std::numeric_limits<int>::max()} - adjustment)) {
+                result = static_cast<int>(static_cast<std::int64_t>(value) + adjustment);
+            }
+        }
+    }).visit(bound->second);
+    return result;
 }
 
-std::optional<int> port_count_upper_bound(std::string_view parameter_name) {
-    if (parameter_name == "n_inputs" || parameter_name == "n_outputs" || parameter_name == "n_ports") {
-        return 32;
-    }
-    return std::nullopt;
-}
-
-std::optional<std::string> infer_collection_size_parameter(std::string_view collection_name,
-                                                           bool is_input,
-                                                           const std::vector<domain::BlockParameterDescriptor>& parameters) {
-    std::vector<std::string> candidates;
-    const auto add_candidate = [&](std::string value) {
-        candidates.push_back(std::move(value));
-    };
-
-    auto add_patterns = [&](std::string_view alias) {
-        add_candidate("n_" + std::string(alias));
-        add_candidate("num_" + std::string(alias));
-        add_candidate(std::string(alias));
-        add_candidate(std::string(alias) + "_count");
-        add_candidate("count_" + std::string(alias));
-    };
-
-    const std::string base(collection_name);
-    const auto singular = [&base]() {
-        if (base.size() > 3 && base.ends_with("ies")) {
-            return base.substr(0, base.size() - 3) + "y";
-        }
-        if (base.size() > 1 && base.ends_with('s')) {
-            return base.substr(0, base.size() - 1);
-        }
-        return base;
-    }();
-    const auto plural = [&base]() {
-        if (base.ends_with('s')) {
-            return base;
-        }
-        if (base.ends_with('y') && base.size() > 1) {
-            return base.substr(0, base.size() - 1) + "ies";
-        }
-        return base + "s";
-    }();
-
-    add_patterns(base);
-    if (singular != base) {
-        add_patterns(singular);
-    }
-    if (plural != base && plural != singular) {
-        add_patterns(plural);
-    }
-    add_patterns(is_input ? "in" : "out");
-    add_patterns(is_input ? "input" : "output");
-    add_patterns(is_input ? "inputs" : "outputs");
-
-    std::vector<std::string> unique_candidates;
-    std::set<std::string> seen;
-    unique_candidates.reserve(candidates.size());
-    for (const auto& candidate : candidates) {
-        if (seen.insert(candidate).second) {
-            unique_candidates.push_back(candidate);
-        }
-    }
-
-    const auto matches = [&](const std::string& candidate) {
-        return std::find_if(parameters.begin(), parameters.end(), [&](const auto& parameter) {
-                   return parameter.name == candidate;
-               }) != parameters.end();
-    };
-
-    for (const auto& candidate : unique_candidates) {
-        if (matches(candidate)) {
-            return candidate;
-        }
-    }
-
-    return std::nullopt;
-}
 
 std::string trim_copy(std::string_view value) {
     const auto first = value.find_first_not_of(" \t\n\r");
@@ -342,44 +281,8 @@ std::optional<std::string> infer_collection_element_type(std::string_view block_
     return type;
 }
 
-struct CollectionMetadata {
-    domain::BlockPortCardinalityKind cardinality_kind{domain::BlockPortCardinalityKind::Fixed};
-    std::optional<int> current_port_count;
-    std::optional<int> min_port_count;
-    std::optional<int> max_port_count;
-    std::optional<std::string> size_parameter;
-    std::optional<std::string> element_type;
-};
-
-CollectionMetadata infer_collection_metadata(std::string_view collection_name,
-                                             std::string_view block_id,
-                                             bool is_input,
-                                             const std::vector<domain::BlockParameterDescriptor>& parameters,
-                                             std::size_t current_count) {
-    CollectionMetadata metadata;
-    metadata.cardinality_kind = domain::BlockPortCardinalityKind::Dynamic;
-    metadata.current_port_count = static_cast<int>(current_count);
-    metadata.min_port_count = current_count == 0 ? 0 : 1;
-    metadata.max_port_count = -1;
-    metadata.size_parameter = infer_collection_size_parameter(collection_name, is_input, parameters);
-    metadata.element_type = infer_collection_element_type(block_id);
-
-    if (metadata.size_parameter.has_value()) {
-        if (const auto lower = port_count_lower_bound(*metadata.size_parameter)) {
-            metadata.min_port_count = *lower;
-        }
-        if (const auto upper = port_count_upper_bound(*metadata.size_parameter)) {
-            metadata.max_port_count = *upper;
-        }
-    }
-
-    return metadata;
-}
-
 domain::BlockPortDescriptor to_port_descriptor(const gr::BlockModel::DynamicPortOrCollection& port_or_collection,
-                                               std::string_view block_id,
-                                               const std::vector<domain::BlockParameterDescriptor>& parameters,
-                                               bool is_input) {
+                                               std::string_view block_id) {
     return std::visit(
         [&](const auto& item) -> domain::BlockPortDescriptor {
             using T = std::decay_t<decltype(item)>;
@@ -393,33 +296,25 @@ domain::BlockPortDescriptor to_port_descriptor(const gr::BlockModel::DynamicPort
                 descriptor.max_port_count = 1;
                 return descriptor;
             } else {
-                std::string type = item.ports.empty() ? std::string() : std::string(item.ports.front().typeName());
-                const auto metadata = infer_collection_metadata(item.name, block_id, is_input, parameters, item.ports.size());
-                if (type.empty() && metadata.element_type.has_value()) {
-                    type = *metadata.element_type;
-                }
                 domain::BlockPortDescriptor descriptor;
                 descriptor.name = std::string(item.name);
-                descriptor.type = std::move(type);
-                descriptor.cardinality_kind = metadata.cardinality_kind;
-                descriptor.current_port_count = metadata.current_port_count;
-                descriptor.min_port_count = metadata.min_port_count;
-                descriptor.max_port_count = metadata.max_port_count;
-                descriptor.size_parameter = metadata.size_parameter;
+                descriptor.type = item.ports.empty() ? infer_collection_element_type(block_id).value_or("")
+                                                     : std::string(item.ports.front().typeName());
+                descriptor.cardinality_kind = domain::BlockPortCardinalityKind::Dynamic;
+                if (std::in_range<int>(item.ports.size())) {
+                    descriptor.current_port_count = static_cast<int>(item.ports.size());
+                }
                 return descriptor;
             }
         },
         port_or_collection);
 }
 
-std::vector<domain::BlockPortDescriptor> to_ports(gr::BlockModel::DynamicPorts& ports,
-                                                  std::string_view block_id,
-                                                  const std::vector<domain::BlockParameterDescriptor>& parameters,
-                                                  bool is_input) {
+std::vector<domain::BlockPortDescriptor> to_ports(const gr::BlockModel::DynamicPorts& ports, std::string_view block_id) {
     std::vector<domain::BlockPortDescriptor> descriptors;
     descriptors.reserve(ports.size());
     for (const auto& port : ports) {
-        descriptors.push_back(to_port_descriptor(port, block_id, parameters, is_input));
+        descriptors.push_back(to_port_descriptor(port, block_id));
     }
     return descriptors;
 }
@@ -547,8 +442,9 @@ domain::BlockDescriptor reflect_block(gr::PluginLoader& loader, const std::strin
     const auto writable = block->writableMembers();
     descriptor.name = block_name(*block, id);
     descriptor.parameters = to_parameters(declarations, gr::settings::heldValues(block->get()), &writable);
-    descriptor.inputs = to_ports(block->dynamicInputPorts(), id, descriptor.parameters, true);
-    descriptor.outputs = to_ports(block->dynamicOutputPorts(), id, descriptor.parameters, false);
+    descriptor.inputs = to_ports(block->dynamicInputPorts(), id);
+    descriptor.outputs = to_ports(block->dynamicOutputPorts(), id);
+    detail::resolve_collection_counts(descriptor, declarations);
     return descriptor;
 }
 
@@ -570,8 +466,10 @@ domain::BlockPortDescriptor parse_port_descriptor(const nlohmann::json& value) {
         }
     };
     read("current_port_count", port.current_port_count);
+    read("expected_port_count", port.expected_port_count);
     read("min_port_count", port.min_port_count);
     read("max_port_count", port.max_port_count);
+    read("count_source", port.count_source);
     read("size_parameter", port.size_parameter);
     return port;
 }
@@ -738,6 +636,92 @@ std::vector<domain::BlockDescriptor> reflect_all(const std::vector<std::string>&
 }  // namespace
 
 namespace detail {
+
+void resolve_collection_counts(domain::BlockDescriptor& block, const gr::property_map& meta) {
+    // A PortCountFor names members without a direction. A name must identify
+    // exactly one collection across both lists, even for descriptor overrides.
+    std::map<std::string, domain::BlockPortDescriptor*> ports;
+    bool has_collections = false;
+    for (auto* direction : {&block.inputs, &block.outputs}) {
+        for (auto& port : *direction) {
+            if (port.cardinality_kind == domain::BlockPortCardinalityKind::Dynamic) {
+                port.count_source = "unknown";
+                port.expected_port_count.reset();
+                port.size_parameter.reset();
+                has_collections = true;
+            }
+            const auto [it, unique] = ports.emplace(port.name, &port);
+            if (!unique) {
+                it->second = nullptr;
+            }
+        }
+    }
+    if (!has_collections) {
+        return;
+    }
+
+    constexpr std::string_view suffix = "::port_count_for";
+    std::map<std::string, std::vector<std::string>> owners;
+    bool unreadable_targets = false;
+    for (const auto& [key, value] : meta) {
+        if (!std::string_view(key).ends_with(suffix)) {
+            continue;
+        }
+        const auto single = value_as_string(value);
+        // Treat non-string entries as empty names so a malformed list still
+        // disqualifies every recognizable target, even if another key claims it.
+        const auto targets = single ? std::vector<std::string>{*single} : value_as_string_list(value, "");
+        if (!targets || std::ranges::all_of(*targets, &std::string::empty)) {
+            unreadable_targets = true;
+            continue;
+        }
+        const bool malformed = std::ranges::contains(*targets, "");
+        for (const auto& target : *targets) {
+            if (malformed) {
+                if (auto it = ports.find(target); it != ports.end()) {
+                    it->second = nullptr;
+                }
+            } else {
+                owners[target].emplace_back(key.data(), key.size() - suffix.size());
+            }
+        }
+    }
+
+    for (const auto& [name, port] : ports) {
+        if (!port || port->cardinality_kind != domain::BlockPortCardinalityKind::Dynamic) {
+            continue;
+        }
+        const auto owner = owners.find(name);
+        if (owner == owners.end()) {
+            if (!unreadable_targets && port->current_port_count) {
+                port->count_source = "snapshot";
+            }
+            continue;
+        }
+        if (owner->second.size() != 1) {
+            continue;
+        }
+        const auto& key = owner->second.front();
+        const auto parameter = std::ranges::find(block.parameters, key, &domain::BlockParameterDescriptor::name);
+        if (parameter == block.parameters.end() || parameter->type != "int") {
+            continue;
+        }
+        const auto lower = count_value(meta, key + "::minimum", 1);
+        const auto upper = count_value(meta, key + "::maximum", -1);
+        if (lower && upper && *lower > *upper) {
+            continue;
+        }
+        port->count_source = "setting";
+        port->size_parameter = key;
+        port->min_port_count = lower;
+        port->max_port_count = upper;
+        if (parameter->runtime_default) continue;
+        const auto count = count_value(meta, key + "::default");
+        if (count && (!lower || *count >= *lower) && (!upper || *count <= *upper)) {
+            port->expected_port_count = count;
+        }
+    }
+}
 
 std::string derive_category_from_block_id(std::string_view id) {
     id = id.substr(0, id.find('<'));

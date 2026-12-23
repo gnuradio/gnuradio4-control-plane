@@ -215,6 +215,127 @@ TEST(Gr4BlockCatalogProviderTest, BlockDetailsIncludeBuiltinParametersAndExtende
     EXPECT_FALSE(signal_type->enum_type->empty());
 }
 
+gr4cp::domain::BlockPortDescriptor collection(const char* name, int size = 0) {
+    gr4cp::domain::BlockPortDescriptor port{name, "float32"};
+    port.cardinality_kind = gr4cp::domain::BlockPortCardinalityKind::Dynamic;
+    port.current_port_count = size;
+    return port;
+}
+
+TEST(Gr4BlockCatalogProviderTest, CountsUseExactKeysAndIndependentBounds) {
+    gr4cp::domain::BlockDescriptor block;
+    block.inputs = {collection("a"), collection("b"), collection("inputs", 3)};
+    block.outputs = {collection("c")};
+    block.parameters = {{"Width", "int", false, 0, ""}, {"height", "int", false, 4, ""},
+                        {"n_inputs", "int", false, 99, ""}};
+    gr::property_map meta{
+        {"Width::port_count_for", std::vector<std::string>{"a", "c"}},
+        {"Width::maximum", 32U}, {"Width::default", std::uint64_t{0}},
+        {"height::default", 4},
+        {"height::port_count_for", "b"},
+        {"height::minimum", 1U}, {"height::minimum_excluded", true},
+        {"height::maximum", 6U}, {"height::maximum_excluded", true},
+    };
+    gr4cp::catalog::detail::resolve_collection_counts(block, meta);
+    for (const auto* port : {&block.inputs[0], &block.outputs[0]}) {
+        EXPECT_EQ(port->count_source, "setting");
+        EXPECT_EQ(port->size_parameter, "Width");
+        EXPECT_FALSE(port->min_port_count);
+        EXPECT_EQ(port->max_port_count, 32);
+        EXPECT_EQ(port->expected_port_count, 0);
+    }
+    EXPECT_EQ(block.inputs[1].size_parameter, "height");
+    EXPECT_EQ(block.inputs[1].min_port_count, 2);
+    EXPECT_EQ(block.inputs[1].max_port_count, 5);
+    EXPECT_EQ(block.inputs[1].current_port_count, 0);
+    EXPECT_EQ(block.inputs[1].expected_port_count, 4);
+    EXPECT_FALSE(block.inputs[2].expected_port_count);
+    EXPECT_EQ(block.inputs[2].count_source, "snapshot");
+    EXPECT_FALSE(block.inputs[2].size_parameter);
+    EXPECT_FALSE(block.inputs[2].min_port_count);
+    EXPECT_FALSE(block.inputs[2].max_port_count);
+}
+
+TEST(Gr4BlockCatalogProviderTest, AmbiguousAndMalformedCountsSupplyNoHint) {
+    gr4cp::domain::BlockDescriptor block;
+    block.inputs = {collection("both"), collection("twice"), collection("orphan"), collection("bad")};
+    block.outputs = {collection("both")};
+    block.parameters = {{"x", "int", false, 1, ""}, {"y", "int", false, 2, ""}};
+    gr4cp::catalog::detail::resolve_collection_counts(block, {
+        {"x::port_count_for", std::vector<std::string>{"both", "twice"}},
+        {"y::port_count_for", "twice"}, {"missing::port_count_for", "orphan"},
+        {"bad::port_count_for", false},
+    });
+    for (const auto& port : block.inputs) {
+        EXPECT_EQ(port.count_source, "unknown");
+        EXPECT_FALSE(port.size_parameter);
+    }
+    EXPECT_EQ(block.outputs[0].count_source, "unknown");
+}
+
+TEST(Gr4BlockCatalogProviderTest, MalformedTargetListCannotHideASecondOwner) {
+    gr4cp::domain::BlockDescriptor block;
+    block.inputs = {collection("inputs", 2)};
+    block.outputs = {collection("outputs")};
+    block.parameters = {{"width", "int", false, 4, ""}, {"other", "int", false, 3, ""}};
+    gr4cp::catalog::detail::resolve_collection_counts(block, {
+        {"width::port_count_for", "inputs"},
+        {"width::maximum", 32U},
+        {"other::port_count_for", std::vector<std::string>{"inputs", ""}},
+    });
+    const auto& port = block.inputs.front();
+    EXPECT_EQ(port.count_source, "unknown");
+    EXPECT_FALSE(port.size_parameter);
+    EXPECT_FALSE(port.max_port_count);
+    EXPECT_EQ(port.current_port_count, 2);
+    EXPECT_EQ(block.outputs.front().count_source, "snapshot");
+}
+
+TEST(Gr4BlockCatalogProviderTest, MixedTargetListInvalidatesOnlyTheNamedCollections) {
+    using gr::pmt::Value;
+    gr4cp::domain::BlockDescriptor block;
+    block.inputs = {collection("inputs"), collection("side")};
+    block.outputs = {collection("outputs"), collection("other")};
+    block.parameters = {{"width", "int", false, 0, ""}, {"bad", "int", false, 3, ""}};
+    gr4cp::catalog::detail::resolve_collection_counts(block, {
+        {"bad::port_count_for", gr::Tensor<Value>{Value("inputs"), Value(3), Value("outputs")}},
+        {"width::port_count_for", std::vector<std::string>{"inputs", "side", "other"}},
+    });
+    for (const auto* port : {&block.inputs[0], &block.outputs[0]}) {
+        EXPECT_EQ(port->count_source, "unknown");
+        EXPECT_FALSE(port->size_parameter);
+    }
+    for (const auto* port : {&block.inputs[1], &block.outputs[1]}) {
+        EXPECT_EQ(port->count_source, "setting");
+        EXPECT_EQ(port->size_parameter, "width");
+    }
+}
+
+TEST(Gr4BlockCatalogProviderTest, UnknownOrInvalidDefaultsDoNotPredictCounts) {
+    gr4cp::domain::BlockDescriptor block;
+    block.inputs = {collection("a", 3)};
+    block.parameters = {{"x", "int", false, nullptr, ""}};
+    gr::property_map meta{{"x::port_count_for", "a"}, {"x::maximum", 4}, {"x::maximum_excluded", true}};
+    for (const auto& value : {gr::pmt::Value(), gr::pmt::Value(-1), gr::pmt::Value(4), gr::pmt::Value(UINT64_MAX)}) {
+        meta["x::default"] = value;
+        gr4cp::catalog::detail::resolve_collection_counts(block, meta);
+        EXPECT_FALSE(block.inputs.front().expected_port_count);
+        EXPECT_EQ(block.inputs.front().current_port_count, 3);
+    }
+}
+
+TEST(Gr4BlockCatalogProviderTest, WideBoundsDoNotWrap) {
+    gr4cp::domain::BlockDescriptor block;
+    block.inputs = {collection("a"), collection("b")};
+    block.parameters = {{"x", "int", false, 0, ""}, {"y", "int", false, 1, ""}};
+    gr4cp::catalog::detail::resolve_collection_counts(block, {
+        {"x::port_count_for", "a"}, {"x::minimum", 1}, {"x::maximum", UINT64_MAX},
+        {"y::port_count_for", "b"}, {"y::maximum", std::uint64_t{INT_MAX} + 1}, {"y::maximum_excluded", true},
+    });
+    EXPECT_FALSE(block.inputs[0].max_port_count);
+    EXPECT_EQ(block.inputs[1].max_port_count, INT_MAX);
+}
+
 TEST(Gr4BlockCatalogProviderTest, DynamicPortCollectionsExposeCollectionMetadata) {
     gr4cp::catalog::Gr4BlockCatalogProvider provider(gr4cp::test::plugin_loader());
 
@@ -241,6 +362,7 @@ TEST(Gr4BlockCatalogProviderTest, DynamicPortCollectionsExposeCollectionMetadata
     EXPECT_FALSE(port_it->type.empty());
     EXPECT_EQ(port_it->cardinality_kind, gr4cp::domain::BlockPortCardinalityKind::Dynamic);
     EXPECT_TRUE(port_it->current_port_count.has_value());
+    EXPECT_EQ(port_it->count_source, "setting");
     EXPECT_EQ(port_it->min_port_count, 1);
     EXPECT_EQ(port_it->max_port_count, 32);
     EXPECT_EQ(port_it->size_parameter, "n_inputs");

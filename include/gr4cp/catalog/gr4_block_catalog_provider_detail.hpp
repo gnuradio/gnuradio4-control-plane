@@ -10,6 +10,7 @@
 
 namespace gr4cp::catalog::detail {
 
+void resolve_collection_counts(domain::BlockDescriptor& block, const gr::property_map& meta);
 
 std::string derive_category_from_block_id(std::string_view id);
 

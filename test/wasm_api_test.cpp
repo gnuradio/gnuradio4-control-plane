@@ -23,6 +23,7 @@ public:
     std::vector<gr4cp::domain::BlockDescriptor> list() const override {
         gr4cp::domain::BlockPortDescriptor port("inputs", "float32");
         port.cardinality_kind = gr4cp::domain::BlockPortCardinalityKind::Dynamic;
+        port.count_source = "setting";
         port.size_parameter = "width";
         port.current_port_count = 0;
         port.max_port_count = 32;
@@ -115,6 +116,9 @@ TEST_F(WasmApiTest, PortAndParameterDeclarationsMatchHttpForListAndDetail) {
         EXPECT_TRUE(device.at("default").is_null());
         EXPECT_FALSE(width.contains("runtime_mutability"));
         const auto& input = block.at("inputs").at(0);
+        const auto& output = block.at("outputs").at(0);
+        EXPECT_FALSE(output.contains("count_source"));
+        EXPECT_EQ(input.at("count_source"), "setting");
         EXPECT_EQ(input.at("size_parameter"), "width");
         EXPECT_EQ(input.at("current_port_count"), 0);
         EXPECT_EQ(input.at("max_port_count"), 32);
