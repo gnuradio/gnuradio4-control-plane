@@ -170,33 +170,27 @@ Block* resolve_runtime_block(std::map<std::string, Block, std::less<>>& blocks,
     });
 }
 
-// Converts a double-precision complex patch value to single precision when the block holds a single-precision complex
-// value, and each such element of a list when the block holds a list of them. The framework converts neither complex
-// precision to the other.
-gr::pmt::Value with_held_complex_precision(const gr::pmt::Value& value,
-                                          const std::expected<gr::settings::Value, gr::settings::Rejected>& held) {
-    if (!held.has_value()) {
+// The wire representation of a complex value is also a valid property map.
+// Decode it only for a setting whose declaration has complex elements.
+gr::pmt::Value decode_complex(const gr::pmt::Value& value) {
+    const auto* map = value.get_if<gr::property_map>();
+    if (!map || map->size() != 2 || !map->contains("real") || !map->contains("imag")) {
         return value;
     }
-    const auto narrowed = [](const gr::pmt::Value& item) -> gr::pmt::Value {
-        if (const auto* wide = item.get_if<std::complex<double>>(); wide != nullptr) {
-            return std::complex<float>(static_cast<float>(wide->real()), static_cast<float>(wide->imag()));
-        }
-        return item;
+    const auto& real = map->at("real");
+    const auto& imag = map->at("imag");
+    if ((!real.is_integral() && !real.is_floating_point()) ||
+        (!imag.is_integral() && !imag.is_floating_point())) {
+        return value;
+    }
+    const auto part = [](const gr::pmt::Value& number) {
+        double result = 0.0;
+        gr::pmt::ValueVisitor([&]<typename T>(const T& item) {
+            if constexpr (std::integral<T> || std::floating_point<T>) result = static_cast<double>(item);
+        }).visit(number);
+        return result;
     };
-    if (held->value.get_if<std::complex<float>>() != nullptr) {
-        return narrowed(value);
-    }
-    const auto* elements = value.get_if<gr::Tensor<gr::pmt::Value>>();
-    if (held->value.get_if<gr::Tensor<std::complex<float>>>() == nullptr || elements == nullptr) {
-        return value;
-    }
-    gr::Tensor<gr::pmt::Value> result;
-    result.reserve(elements->size());
-    for (const auto& element : *elements) {
-        result.push_back(narrowed(element));
-    }
-    return result;
+    return std::complex<double>(part(real), part(imag));
 }
 
 SessionNotRunningError not_running(const domain::Session& session, std::string_view action) {
@@ -331,96 +325,26 @@ bool normalize_connection(gr::pmt::Value& connection) {
     return true;
 }
 
-// Moves the parameter `name` of a block entry under the entry's meta_information. The graph loader refuses a parameter
-// the block does not declare and restores the entry's meta_information onto the block.
-bool move_parameter_to_meta_information(gr::property_map& block, gr::property_map& parameters, std::string_view name) {
-    const std::pmr::string key(name);
-    const auto it = parameters.find(key);
-    if (it == parameters.end()) {
-        return false;
-    }
+// Stream intent belongs to the session plan. Only the transport and endpoint
+// binding are settings in the graph passed to Core.
+void remove_stream_intent(gr::property_map& block, const std::vector<domain::RuntimeStreamBinding>& bindings) {
+    const auto entry = block.find("parameters");
+    if (entry == block.end()) return;
+    auto* parameters = entry->second.get_if<gr::property_map>();
+    if (!parameters) return;
 
-    gr::property_map meta_information;
-    if (const auto meta_it = block.find("meta_information"); meta_it != block.end()) {
-        if (const auto* existing = meta_it->second.get_if<gr::property_map>(); existing != nullptr) {
-            meta_information = *existing;
-        }
-    }
-    meta_information.insert_or_assign(key, it->second);
-    parameters.erase(it);
-    block["meta_information"] = meta_information;
-    return true;
-}
-
-// Moves a block's nested `stream` map under its meta_information. The control plane reads the map from the session's
-// graph text, and no block declares it.
-void move_stream_intent_to_meta_information(gr::property_map& block) {
-    const auto parameters_it = block.find("parameters");
-    if (parameters_it == block.end()) {
-        return;
-    }
-    const auto* existing = parameters_it->second.get_if<gr::property_map>();
-    if (existing == nullptr) {
-        return;
-    }
-
-    auto parameters = *existing;
-    if (move_parameter_to_meta_information(block, parameters, "stream")) {
-        block["parameters"] = parameters;
+    parameters->erase("stream");
+    const auto key = parameters->find("name");
+    if (key == parameters->end()) return;
+    const auto name = value_as_string(key->second);
+    if (name && !name->empty() && std::ranges::any_of(bindings, [&](const auto& binding) {
+            return binding.plan.block_instance_name == *name;
+        })) {
+        parameters->erase("stream_id");
+        parameters->erase("payload_format");
     }
 }
 
-// Moves the flat `stream_id` and `payload_format` keys of each block bound to a managed stream under its
-// meta_information. The binding's endpoint and transport reach the block as load overrides. Returns whether a key
-// moved.
-bool move_bound_stream_keys_to_meta_information(gr::property_map& root,
-                                                const std::vector<domain::RuntimeStreamBinding>& bindings) {
-    const auto it = root.find("blocks");
-    if (bindings.empty() || it == root.end()) {
-        return false;
-    }
-    auto* blocks = it->second.get_if<gr::Tensor<gr::pmt::Value>>();
-    if (blocks == nullptr) {
-        return false;
-    }
-
-    bool changed = false;
-
-    for (auto& block_value : *blocks) {
-        auto* block = block_value.get_if<gr::property_map>();
-        if (block == nullptr) {
-            continue;
-        }
-
-        gr::property_map parameters;
-        if (const auto parameters_it = block->find("parameters"); parameters_it != block->end()) {
-            if (const auto* existing = parameters_it->second.get_if<gr::property_map>(); existing != nullptr) {
-                parameters = *existing;
-            }
-        }
-
-        std::optional<std::string> name;
-        if (const auto name_it = parameters.find("name"); name_it != parameters.end()) {
-            name = value_as_string(name_it->second);
-        }
-        if (!name.has_value() || name->empty() ||
-            std::ranges::none_of(bindings, [&name](const auto& binding) { return binding.plan.block_instance_name == *name; })) {
-            continue;
-        }
-
-        const bool moved_id = move_parameter_to_meta_information(*block, parameters, "stream_id");
-        const bool moved_format = move_parameter_to_meta_information(*block, parameters, "payload_format");
-        if (moved_id || moved_format) {
-            (*block)["parameters"] = parameters;
-            changed = true;
-        }
-    }
-    return changed;
-}
-
-// Returns the graph document the runtime loads: each block entry in the shape the graph loader reads, the stream keys
-// of `bindings` and every nested `stream` map moved under the block's meta_information, and each connection's ports as
-// indices or names.
 std::string normalize_graph_content(std::string_view content, const std::vector<domain::RuntimeStreamBinding>& bindings) {
     const auto parsed = gr::pmt::yaml::deserialize(content);
     if (!parsed.has_value()) {
@@ -436,14 +360,12 @@ std::string normalize_graph_content(std::string_view content, const std::vector<
                 if (auto* block = block_value.get_if<gr::property_map>(); block != nullptr) {
                     const auto before = *block;
                     normalize_block(*block);
-                    move_stream_intent_to_meta_information(*block);
+                    remove_stream_intent(*block, bindings);
                     changed = changed || (*block != before);
                 }
             }
         }
     }
-
-    changed = move_bound_stream_keys_to_meta_information(root, bindings) || changed;
 
     if (auto it = root.find("connections"); it != root.end()) {
         if (auto* connections = it->second.get_if<gr::Tensor<gr::pmt::Value>>(); connections != nullptr) {
@@ -740,6 +662,11 @@ void Gr4RuntimeManager::set_block_settings(const domain::Session& session,
     const auto accepted = block->writableMembers();
     std::string foreign;
     for (const auto& [key, _] : patch) {
+        // Session addressing uses the authored block name. The catalog exposes
+        // it as immutable for live updates even though Core permits naming a block.
+        if (key == "name" || key == "unique_name") {
+            throw SettingsRefusedError(std::format("block {} has an immutable identity setting {}", block_target, key));
+        }
         if (!accepted.contains(std::string(key))) {
             foreign += foreign.empty() ? std::string(key) : ", " + std::string(key);
         }
@@ -748,10 +675,30 @@ void Gr4RuntimeManager::set_block_settings(const domain::Session& session,
         throw SettingsRefusedError(std::format("block {} has no setting named {}", block_target, foreign));
     }
     gr::property_map converted;
+    std::optional<gr::property_map> declarations;
     for (const auto& [key, value] : patch) {
-        converted.insert_or_assign(key, with_held_complex_precision(value, block->get(std::string(key))));
+        const auto* elements = value.get_if<gr::Tensor<gr::pmt::Value>>();
+        if (value.is_map() || (elements && std::ranges::any_of(*elements, &gr::pmt::Value::is_map))) {
+            if (!declarations) declarations = block->typeDeclarations();
+            const auto entry = declarations->find(std::string(key) + "::type");
+            if (entry != declarations->end()) {
+                const auto type = entry->second.value_or(std::string_view{});
+                if (type == "complex32" || type == "complex64") {
+                    converted.emplace(key, decode_complex(value));
+                    continue;
+                }
+                if (elements && (type.starts_with("complex32_vector") || type.starts_with("complex64_vector"))) {
+                    gr::Tensor<gr::pmt::Value> decoded;
+                    decoded.reserve(elements->size());
+                    for (const auto& element : *elements) decoded.push_back(decode_complex(element));
+                    converted.emplace(key, std::move(decoded));
+                    continue;
+                }
+            }
+        }
+        converted.emplace(key, value);
     }
-    // a key that fails as the call applies it is answered as refused
+    // Core converts values to their declared types and checks the entire patch.
     const auto staged = block->set(converted, gr::settings::noWait);
     if (const auto refused = staged.has_value() ? detail::failed_keys(*staged) : staged.error(); !refused.empty()) {
         throw SettingsRefusedError(
