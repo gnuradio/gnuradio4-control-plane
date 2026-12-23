@@ -589,9 +589,6 @@ std::vector<domain::BlockParameterDescriptor> to_parameters(gr::BlockModel& bloc
         descriptor.ui_hint = parameter_ui_hint(name);
         descriptors.push_back(std::move(descriptor));
     }
-    std::sort(descriptors.begin(), descriptors.end(), [](const auto& left, const auto& right) {
-        return left.name < right.name;
-    });
     return descriptors;
 }
 
