@@ -510,6 +510,20 @@ TEST(Gr4BlockCatalogProviderTest, UnknownOrInvalidDefaultsDoNotPredictCounts) {
     }
 }
 
+TEST(Gr4BlockCatalogProviderTest, RuntimePortCountPreservesTheLinkWithoutPredictingASize) {
+    const gr::property_map meta{{"width::type", "int32"}, {"width::port_count_for", "streams"},
+                                {"width::runtime_default", true}, {"width::default", 0}};
+    gr4cp::domain::BlockDescriptor block;
+    block.inputs = {collection("streams", 3)};
+    block.parameters = gr4cp::catalog::detail::describe_parameters({}, {}, meta, false);
+    ASSERT_EQ(block.parameters.size(), 1U);
+    EXPECT_TRUE(block.parameters.front().default_value.is_null());
+    gr4cp::catalog::detail::resolve_collection_counts(block, meta);
+    EXPECT_EQ(block.inputs.front().size_parameter, "width");
+    EXPECT_FALSE(block.inputs.front().expected_port_count);
+    EXPECT_EQ(block.inputs.front().current_port_count, 3);
+}
+
 TEST(Gr4BlockCatalogProviderTest, WideBoundsDoNotWrap) {
     gr4cp::domain::BlockDescriptor block;
     block.inputs = {collection("a"), collection("b")};
@@ -520,6 +534,119 @@ TEST(Gr4BlockCatalogProviderTest, WideBoundsDoNotWrap) {
     });
     EXPECT_FALSE(block.inputs[0].max_port_count);
     EXPECT_EQ(block.inputs[1].max_port_count, INT_MAX);
+}
+
+using Constraint = gr4cp::domain::BlockParameterConstraint;
+
+TEST(Gr4BlockCatalogProviderTest, CatalogDefaultsUseLiveSettingValueShapes) {
+    const auto parameters = gr4cp::catalog::detail::describe_parameters(
+        {{"bins", std::vector<std::uint32_t>{0, UINT32_MAX}}, {"count", UINT64_MAX},
+         {"offset", std::complex<float>(1.f, -2.f)}, {"options", gr::property_map{{"enabled", true}}}}, {}, {});
+    ASSERT_EQ(parameters.size(), 4U);
+    EXPECT_EQ(parameters[0].default_value, nlohmann::json::array({0, UINT32_MAX}));
+    EXPECT_EQ(parameters[1].default_value, std::to_string(UINT64_MAX));
+    EXPECT_EQ(parameters[2].default_value, (nlohmann::json{{"real", 1.0}, {"imag", -2.0}}));
+    EXPECT_EQ(parameters[3].default_value, (nlohmann::json{{"enabled", true}}));
+}
+
+TEST(Gr4BlockCatalogProviderTest, PackBitsDerivesItsInputChunkDuringSetup) {
+    gr4cp::catalog::Gr4BlockCatalogProvider provider(gr4cp::test::plugin_loader());
+    const auto catalog = provider.list();
+    const auto pack = std::ranges::find(catalog, "gr::blocks::math::PackBits", &gr4cp::domain::BlockDescriptor::id);
+    if (pack == catalog.end()) GTEST_SKIP() << "PackBits is not installed";
+    const auto check = [](const auto& block, int expected) {
+        const auto input = std::ranges::find(block.parameters, "input_chunk_size", &gr4cp::domain::BlockParameterDescriptor::name);
+        ASSERT_NE(input, block.parameters.end());
+        EXPECT_EQ(input->default_value, expected);
+    };
+    check(*pack, 1);
+    check(provider.observeDefaultInstance(pack->id), 8);
+    check(*pack, 1);
+}
+
+TEST(Gr4BlockCatalogProviderTest, DeclaredDefaultsKeepTypedValuesAndAccessWithoutObservation) {
+    const gr::property_map meta{
+        {"bins::type", "uint32_vector"}, {"bins::default", std::vector<std::uint32_t>{}},
+        {"count::type", "uint64"}, {"count::default", UINT64_MAX}, {"count::access", "read_only"},
+        {"device::type", "float64"},
+        {"enabled::type", "bool"}, {"enabled::default", false},
+        {"label::type", "str"}, {"label::default", ""},
+        {"offset::type", "complex32"}, {"offset::default", std::complex<float>(1.f, -2.f)},
+        {"options::type", "map"}, {"options::default", gr::property_map{}},
+        {"width::type", "int32"}, {"width::default", 0}, {"width::one_of", std::vector<int>{1, 3}},
+        {"width::port_count_for", "streams"},
+    };
+    gr4cp::domain::BlockDescriptor block;
+    block.parameters = gr4cp::catalog::detail::describe_parameters({}, {}, meta, false);
+    const auto& parameters = block.parameters;
+    ASSERT_EQ(parameters.size(), 8U);
+    EXPECT_EQ(parameters[0].default_value, nlohmann::json::array());
+    EXPECT_EQ(parameters[1].default_value, std::to_string(UINT64_MAX));
+    EXPECT_EQ(parameters[1].runtime_mutability, "read_only");
+    EXPECT_TRUE(parameters[2].default_value.is_null());
+    EXPECT_EQ(parameters[3].default_value, false);
+    EXPECT_EQ(parameters[4].default_value, "");
+    EXPECT_EQ(parameters[5].default_value, (nlohmann::json{{"real", 1.0}, {"imag", -2.0}}));
+    EXPECT_EQ(parameters[6].default_value, nlohmann::json::object());
+    EXPECT_EQ(parameters[7].default_value, 0);
+    block.inputs = {collection("streams", 1)};
+    gr4cp::catalog::detail::resolve_collection_counts(block, meta);
+    EXPECT_FALSE(block.inputs.front().expected_port_count);
+    EXPECT_EQ(block.inputs.front().current_port_count, 1);
+}
+
+TEST(Gr4BlockCatalogProviderTest, DeclaredAndWritableKeysNeedNoHeldDefault) {
+    const auto parameters = gr4cp::catalog::detail::describe_parameters(
+        {{"fixed", false}, {"name", "block"}}, {"fixed", "name", "unreported"},
+        {{"fixed::access", "read_only"}, {"status::type", "uint64"}, {"status::access", "read_only"},
+         {"status::documentation", "Samples"}, {"unreported::update_policy", "stopped"}});
+    ASSERT_EQ(parameters.size(), 4U);
+    EXPECT_EQ(parameters[0].runtime_mutability, "read_only");
+    EXPECT_EQ(parameters[0].default_value, false);
+    EXPECT_EQ(parameters[1].runtime_mutability, "immutable");
+    EXPECT_EQ(parameters[2].name, "status");
+    EXPECT_EQ(parameters[2].declared_type, "uint64");
+    EXPECT_EQ(parameters[2].type, "int");
+    EXPECT_EQ(parameters[2].summary, "Samples");
+    EXPECT_EQ(parameters[2].runtime_mutability, "read_only");
+    EXPECT_TRUE(parameters[2].default_value.is_null());
+    EXPECT_FALSE(parameters[2].update_policy);
+    EXPECT_EQ(parameters[3].name, "unreported");
+    EXPECT_EQ(parameters[3].update_policy, "stopped");
+    EXPECT_FALSE(parameters[3].runtime_mutability);
+}
+
+TEST(Gr4BlockCatalogProviderTest, PreservesTypedChoicesBoundsAndEnumSubsets) {
+    const auto parameters = gr4cp::catalog::detail::describe_parameters({}, {"gain", "mode", "width", "wide"}, {
+        {"gain::type", "float32"}, {"gain::unit", "dB"},
+        {"gain::minimum", 0.0F}, {"gain::minimum_excluded", true}, {"gain::limits", "over 0"},
+        {"mode::enum_values", std::vector<std::string>{"A", "B", "C"}}, {"mode::enum_type", "Mode"},
+        {"mode::one_of", gr::Tensor<gr::pmt::Value>{gr::pmt::Value("A"), gr::pmt::Value("C")}},
+        {"wide::maximum", UINT64_MAX}, {"wide::maximum_excluded", false},
+        {"width::minimum", 0}, {"width::minimum_excluded", false},
+        {"width::maximum", 0}, {"width::maximum_excluded", false},
+        {"width::one_of", std::vector<int>{0, 2, 8}}, {"width::update_policy", "topology"}});
+    ASSERT_EQ(parameters.size(), 4U);
+    const auto& gain = parameters[0];
+    EXPECT_EQ(gain.minimum, Constraint(0.0));
+    EXPECT_EQ(gain.minimum_excluded, true);
+    EXPECT_FALSE(gain.maximum);
+    EXPECT_FALSE(gain.maximum_excluded);
+    EXPECT_EQ(gain.limits, "over 0");
+    EXPECT_EQ(gain.unit, "dB");
+    EXPECT_EQ(parameters[1].enum_type, "Mode");
+    EXPECT_EQ(parameters[1].enum_choices, (std::vector<std::string>{"A", "B", "C"}));
+    EXPECT_EQ(parameters[1].one_of, (std::vector<Constraint>{"A", "C"}));
+    EXPECT_EQ(parameters[2].maximum, Constraint(std::to_string(UINT64_MAX)));
+    EXPECT_FALSE(parameters[2].minimum);
+    const auto& width = parameters[3];
+    EXPECT_EQ(width.minimum, Constraint(0));
+    EXPECT_EQ(width.maximum, width.minimum);
+    EXPECT_EQ(width.maximum_excluded, false);
+    EXPECT_EQ(width.minimum_excluded, false);
+    EXPECT_EQ(width.one_of, (std::vector<Constraint>{0, 2, 8}));
+    EXPECT_EQ(width.update_policy, "topology");
+    EXPECT_FALSE(width.runtime_mutability);
 }
 
 TEST(Gr4BlockCatalogProviderTest, DynamicPortCollectionsExposeCollectionMetadata) {
@@ -553,6 +680,14 @@ TEST(Gr4BlockCatalogProviderTest, DynamicPortCollectionsExposeCollectionMetadata
     EXPECT_EQ(port_it->min_port_count, 1);
     EXPECT_EQ(port_it->max_port_count, 32);
     EXPECT_EQ(port_it->size_parameter, "n_inputs");
+    const auto count = std::ranges::find(block_it->parameters, "n_inputs", &gr4cp::domain::BlockParameterDescriptor::name);
+    ASSERT_NE(count, block_it->parameters.end());
+    EXPECT_EQ(count->update_policy, "topology");
+    EXPECT_FALSE(count->runtime_mutability);
+    EXPECT_EQ(count->minimum, Constraint(1));
+    EXPECT_EQ(count->maximum, Constraint(32));
+    EXPECT_EQ(count->minimum_excluded, false);
+    EXPECT_EQ(count->maximum_excluded, false);
 }
 
 }  // namespace

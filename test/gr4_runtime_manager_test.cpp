@@ -1348,6 +1348,37 @@ TEST_F(Gr4RuntimeManagerTest, ImmediateSettingsUpdateAnswersWithinTheCall) {
     runtime_.destroy(session);
 }
 
+TEST_F(Gr4RuntimeManagerTest, ChangedStoppedSettingRejectsWholePatchButSameValueAllowsLiveChange) {
+    gr4cp::test::register_test_blocks();
+    auto session = make_session("runtime_stopped_setting", R"(blocks:
+  - id: "gr4cp::test::LimitedSource"
+    parameters:
+      name: "src0"
+  - id: "gr::blocks::basic::NullSink<float32>"
+    parameters:
+      name: "sink0"
+connections:
+  - ["src0", 0, "sink0", 0]
+)");
+    runtime_.prepare(session);
+    runtime_.start(session);
+    const auto patch = [&](int mode) {
+        runtime_.set_block_settings(session, "src0", {{"mode", mode}, {"gain", 0.75F}},
+                                    gr4cp::runtime::BlockSettingsMode::Staged);
+    };
+    EXPECT_THROW(patch(2), gr4cp::runtime::SettingsRefusedError);
+    const auto before = runtime_.get_block_settings(session, "src0");
+    EXPECT_EQ(before.at("gain").value_or(0.0F), 0.5F);
+    EXPECT_EQ(before.at("mode").value_or(0), 1);
+
+    EXPECT_NO_THROW(patch(1));
+    const auto after = read_setting_until(runtime_, session, "src0", "gain", 0.75F);
+    EXPECT_EQ(after.at("gain").value_or(0.0F), 0.75F);
+    EXPECT_EQ(after.at("mode").value_or(0), 1);
+    runtime_.stop(session);
+    runtime_.destroy(session);
+}
+
 TEST_F(Gr4RuntimeManagerTest, UndeclaredSettingKeyIsRefusedAndNothingStaged) {
     auto session = make_session("runtime_undeclared_setting", continuous_graph_yaml());
     runtime_.prepare(session);

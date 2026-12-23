@@ -34,6 +34,7 @@ inline nlohmann::json block_port_to_json(const domain::BlockPortDescriptor& port
 }
 
 inline nlohmann::json block_parameter_to_json(const domain::BlockParameterDescriptor& parameter) {
+    const auto encode = [](const auto& value) -> nlohmann::json { return value; };
     nlohmann::json body{
         {"name", parameter.name},
         {"type", parameter.type},
@@ -51,6 +52,22 @@ inline nlohmann::json block_parameter_to_json(const domain::BlockParameterDescri
     put("value_kind", parameter.value_kind);
     put("enum_choices", parameter.enum_choices);
     put("enum_type", parameter.enum_type);
+    put("declared_type", parameter.declared_type);
+    put("update_policy", parameter.update_policy);
+    put("unit", parameter.unit);
+    put("limits", parameter.limits);
+    if (parameter.minimum) {
+        body["minimum"] = std::visit(encode, *parameter.minimum);
+        put("minimum_excluded", parameter.minimum_excluded);
+    }
+    if (parameter.maximum) {
+        body["maximum"] = std::visit(encode, *parameter.maximum);
+        put("maximum_excluded", parameter.maximum_excluded);
+    }
+    if (parameter.one_of) {
+        auto& choices = body["one_of"] = nlohmann::json::array();
+        for (const auto& choice : *parameter.one_of) choices.push_back(std::visit(encode, choice));
+    }
     return body;
 }
 

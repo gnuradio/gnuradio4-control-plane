@@ -11,7 +11,8 @@
 
 namespace gr4cp::domain {
 
-// Catalog defaults use JSON for the shared catalog serializer.
+using BlockParameterConstraint = std::variant<bool, std::int64_t, double, std::string>;
+// Defaults have the same wire values as settings reads, including lists, maps and complex numbers.
 using BlockParameterDefault = nlohmann::json;
 
 enum class BlockPortCardinalityKind {
@@ -54,6 +55,15 @@ struct BlockParameterDescriptor {
     std::optional<std::string> value_kind;
     std::optional<std::vector<std::string>> enum_choices;
     std::optional<std::string> enum_type;
+    std::optional<std::string> declared_type;
+    std::optional<std::string> update_policy;
+    std::optional<std::string> unit;
+    std::optional<BlockParameterConstraint> minimum;
+    std::optional<BlockParameterConstraint> maximum;
+    std::optional<bool> minimum_excluded;
+    std::optional<bool> maximum_excluded;
+    std::optional<std::vector<BlockParameterConstraint>> one_of;
+    std::optional<std::string> limits;
 
     bool operator==(const BlockParameterDescriptor&) const = default;
 

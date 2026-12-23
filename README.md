@@ -309,6 +309,21 @@ The catalog no longer emits `render_port_count`, `handle_name_template`, `ui_hin
 or `visible`. Categories follow the registered namespace. Clients own grouping and
 display. The session reserves block names for routing.
 
+Both catalog routes report `runtime_mutability` and any `update_policy` (`stopped`
+or `topology`). Use `minimum`, `maximum`, their `_excluded` flags and `one_of` for
+validation. Integer bounds and choices outside JavaScript's safe range are
+decimal strings. Parameter defaults use the same JSON representation as live
+settings reads, including complex pairs, arrays, maps and decimal strings
+for 64-bit integers. A key without a declared default has a null default. This includes instance identifiers and reported status.
+Configuration defaults precede settings setup. For example, PackBits declares an input
+chunk size of 1. Setup derives 8 from the default packing width. CPM modulation, the
+decimating frequency estimator, polyphase filter banks and other bit packers also
+adjust chunk sizes during setup. Use the explicit observation operation for these
+initial values or the session settings API for live values. Rebuild older ABI 18
+producers to supply declared defaults. Missing values never trigger a factory call.
+
+The catalog exposes enum choices and type. Custom labels belong to the application.
+
 Use Core with plugin ABI 18 and rebuild the host and every plugin together.
 Core [#285](https://github.com/gnuradio/gnuradio4-core/pull/285) supplies structural
 port schema v1. Upgrade Studio and the control plane together for setting-based port
