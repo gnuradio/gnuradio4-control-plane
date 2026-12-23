@@ -292,17 +292,37 @@ Only the explicit C++ operation
 It can fail independently of listing. Linux and macOS use a forked worker with a ten-second
 timeout. Windows and WASM contain exceptions in-process. Observation does not start a graph.
 
+For ports with `schema_version: 1`, `collection_kind` is `single`, `fixed` or `dynamic`.
+A single port uses its name directly. Collections use indexed endpoints such as
+`in#0`, even when `fixed_extent` is one. Empty collections have no endpoints
+but retain their declared element type.
+
 For dynamic collections, `count_source` identifies how to interpret the count. With `setting`,
 `size_parameter` names the exact setting that sizes this collection. Several collections can
-share a setting. Optional `min_port_count` and `max_port_count` are inclusive integer bounds.
+share a setting. When available, `expected_port_count` is the bounded declared default
+count. An explicit graph value overrides this prediction, including zero. Optional `min_port_count` and `max_port_count` are inclusive integer bounds.
 With `snapshot`, only the default instance's size is known. With `unknown`, the relationship
 could not be resolved. `current_port_count` is always an observation of the default instance.
-Zero is a valid count. Use the controlling setting's default when no value is supplied for a setting-sized collection.
+Zero is a valid count. Use the declared extent for fixed collections and the
+controlling setting's default when no value is supplied for a setting-sized collection.
 The catalog no longer emits `render_port_count`, `handle_name_template`, `ui_hint`
 or `visible`. Categories follow the registered namespace. Clients own grouping and
 display. The session reserves block names for routing.
 
 Use Core with plugin ABI 18 and rebuild the host and every plugin together.
+Core [#285](https://github.com/gnuradio/gnuradio4-core/pull/285) supplies structural
+port schema v1. Upgrade Studio and the control plane together for setting-based port
+counts. Deploy Studio with fixed-array support before or alongside the version
+1 port catalog, then refresh open Studio tabs.
+
+To verify the matched SDK and Blocks installation, configure with
+`-DENABLE_TESTING=ON -DGR4CP_TEST_PORT_SCHEMA_V1=ON` and run
+`ctest --test-dir <build> -R Gr4PortSchemaIntegrationTest --output-on-failure`.
+These tests require Core port schema v1 and matching plugins. They fail if the
+schema or installed Selector is missing.
+
+Keep saved scalar names and indexed endpoints unchanged. Reconnect any
+unindexed array wires to the intended elements in Studio.
 
 ## CLI
 

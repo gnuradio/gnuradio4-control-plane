@@ -23,6 +23,11 @@ public:
     std::vector<gr4cp::domain::BlockDescriptor> list() const override {
         gr4cp::domain::BlockPortDescriptor port("inputs", "float32");
         port.cardinality_kind = gr4cp::domain::BlockPortCardinalityKind::Dynamic;
+        port.schema_version = 1;
+        port.collection_kind = "dynamic";
+        port.port_kind = "stream";
+        port.is_optional = false;
+        port.is_synchronous = false;
         port.count_source = "setting";
         port.size_parameter = "width";
         port.current_port_count = 0;
@@ -30,7 +35,13 @@ public:
         gr4cp::domain::BlockDescriptor block;
         block.id = "selector";
         block.inputs.push_back(port);
-        block.outputs.emplace_back("outputs", "uint32");
+        auto& output = block.outputs.emplace_back("outputs", "uint32");
+        output.schema_version = 1;
+        output.collection_kind = "fixed";
+        output.fixed_extent = 0;
+        output.port_kind = "stream";
+        output.is_optional = true;
+        output.is_synchronous = true;
         block.parameters.emplace_back("width", "int", false, 0, "Inputs");
         auto& device = block.parameters.emplace_back("device", "string", false, nullptr, "Device");
         device.runtime_default = true;
@@ -116,7 +127,15 @@ TEST_F(WasmApiTest, PortAndParameterDeclarationsMatchHttpForListAndDetail) {
         EXPECT_TRUE(device.at("default").is_null());
         EXPECT_FALSE(width.contains("runtime_mutability"));
         const auto& input = block.at("inputs").at(0);
+        EXPECT_EQ(input.at("schema_version"), 1);
+        EXPECT_EQ(input.at("collection_kind"), "dynamic");
+        EXPECT_EQ(input.at("port_kind"), "stream");
+        EXPECT_EQ(input.at("is_optional"), false);
+        EXPECT_EQ(input.at("is_synchronous"), false);
+        EXPECT_FALSE(input.contains("fixed_extent"));
         const auto& output = block.at("outputs").at(0);
+        EXPECT_EQ(output.at("collection_kind"), "fixed");
+        EXPECT_EQ(output.at("fixed_extent"), 0);
         EXPECT_FALSE(output.contains("count_source"));
         EXPECT_EQ(input.at("count_source"), "setting");
         EXPECT_EQ(input.at("size_parameter"), "width");

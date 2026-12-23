@@ -215,6 +215,192 @@ TEST(Gr4BlockCatalogProviderTest, BlockDetailsIncludeBuiltinParametersAndExtende
     EXPECT_FALSE(signal_type->enum_type->empty());
 }
 
+struct SchemaFixture : gr::Block<SchemaFixture> {
+    std::array<gr::PortIn<float>, 0> zero;
+    std::array<gr::PortIn<float>, 1> one;
+    std::array<gr::PortIn<float>, 3> three;
+    gr::MsgPortIn events;
+    std::vector<gr::PortOut<std::uint32_t, gr::Async>> empty;
+    GR_MAKE_REFLECTABLE(SchemaFixture, zero, one, three, events, empty);
+
+    gr::work::Status processBulk(auto&&...) { return gr::work::Status::OK; }
+};
+
+gr::property_map declaration(std::string_view type, std::string_view shape) {
+    return {{"type", type}, {"collection_kind", shape}, {"port_kind", "stream"},
+            {"is_optional", false}, {"is_synchronous", false}};
+}
+
+gr::property_map fixed(std::uint64_t extent) {
+    auto entry = declaration("float32", "fixed");
+    entry["fixed_extent"] = extent;
+    entry["is_synchronous"] = true;
+    return entry;
+}
+
+gr4cp::domain::BlockDescriptor reflect_fixture(gr::BlockFactory factory, gr::TypeDeclarationAccessor describe = &gr::settings::detail::sharedDeclarationTable<SchemaFixture>) {
+    gr::BlockRegistry blocks;
+    gr::SchedulerRegistry schedulers;
+    blocks.insert("test::Fixture<float32>", "", factory, describe, GR_PLUGIN_CURRENT_ABI_VERSION);
+    auto loader = std::make_shared<gr::PluginLoader>(blocks, schedulers, std::span<const std::string>{});
+    return gr4cp::catalog::Gr4BlockCatalogProvider(loader).observeDefaultInstance("test::Fixture<float32>");
+}
+
+#if defined(GR4CP_TEST_PORT_SCHEMA_V1)
+
+TEST(Gr4PortSchemaIntegrationTest, DeclaredSelectorCollectionsHaveUnknownObservedCounts) {
+    const auto catalog = gr4cp::catalog::Gr4BlockCatalogProvider(gr4cp::test::plugin_loader()).listDeclaredTypes();
+    const auto selector = std::find_if(catalog.begin(), catalog.end(), [](const auto& block) {
+        return block.id == "gr::blocks::basic::Selector<float32>";
+    });
+    ASSERT_NE(selector, catalog.end());
+    for (const auto* ports : {&selector->inputs, &selector->outputs}) {
+        const auto collection = std::find_if(ports->begin(), ports->end(), [](const auto& port) {
+            return port.collection_kind == "dynamic";
+        });
+        ASSERT_NE(collection, ports->end());
+        EXPECT_EQ(collection->type, "float32");
+        EXPECT_EQ(collection->count_source, "setting");
+        EXPECT_FALSE(collection->current_port_count.has_value());
+        EXPECT_EQ(collection->expected_port_count, 0);
+    }
+}
+
+TEST(Gr4PortSchemaIntegrationTest, DefaultSelectorHasTypedEmptyCollections) {
+    const auto selector = gr4cp::catalog::Gr4BlockCatalogProvider(gr4cp::test::plugin_loader())
+                              .observeDefaultInstance("gr::blocks::basic::Selector<float32>");
+    const auto check_collection = [](const auto& ports, const char* name, const char* setting) {
+        const auto port = std::find_if(ports.begin(), ports.end(), [name](const auto& candidate) {
+            return candidate.name == name;
+        });
+        ASSERT_NE(port, ports.end());
+        EXPECT_EQ(port->schema_version, 1);
+        EXPECT_EQ(port->type, "float32");
+        EXPECT_EQ(port->collection_kind, "dynamic");
+        EXPECT_EQ(port->current_port_count, 0);
+        EXPECT_EQ(port->count_source, "setting");
+        EXPECT_EQ(port->size_parameter, setting);
+    };
+    check_collection(selector.inputs, "inputs", "n_inputs");
+    check_collection(selector.outputs, "outputs", "n_outputs");
+}
+
+TEST(Gr4PortSchemaIntegrationTest, RegisteredFixedArraysExposeDeclaredExtentsAndNames) {
+    gr::BlockRegistry blocks;
+    gr::SchedulerRegistry schedulers;
+    ASSERT_TRUE(blocks.insert<SchemaFixture>("=test::Declared"));
+    auto loader = std::make_shared<gr::PluginLoader>(blocks, schedulers, std::span<const std::string>{});
+    const auto block = gr4cp::catalog::Gr4BlockCatalogProvider(loader).list().at(0);
+    ASSERT_EQ(block.outputs.size(), 1U);
+    EXPECT_EQ(block.outputs.front().count_source, "unknown");
+    EXPECT_FALSE(block.outputs.front().current_port_count);
+    EXPECT_FALSE(block.outputs.front().expected_port_count);
+    EXPECT_EQ(block.inputs.at(0).fixed_extent, 0);
+    ASSERT_GE(block.inputs.size(), 3U);
+    for (const auto& [index, extent] : {std::pair{1, 1}, {2, 3}}) {
+        const auto& port = block.inputs[index];
+        EXPECT_EQ(port.name, index == 1 ? "one" : "three");
+        EXPECT_EQ(port.schema_version, 1);
+        EXPECT_EQ(port.collection_kind, "fixed");
+        EXPECT_EQ(port.type, "float32");
+        EXPECT_EQ(port.fixed_extent, extent);
+        EXPECT_FALSE(port.current_port_count);
+    }
+}
+
+#endif
+
+TEST(Gr4BlockCatalogProviderTest, MatchesDeclaredPortsByDirectionAndNameInRuntimeOrder) {
+    const auto block = reflect_fixture([](gr::property_map) -> std::unique_ptr<gr::BlockModel> {
+        return std::make_unique<gr::BlockWrapper<SchemaFixture>>();
+    });
+    ASSERT_EQ(block.inputs.size(), 4);
+    EXPECT_EQ(block.inputs[0].name, "zero");
+    EXPECT_EQ(block.inputs[1].name, "one");
+    EXPECT_EQ(block.inputs[2].name, "three");
+    for (const auto& [index, extent] : {std::pair{0, 0}, {1, 1}, {2, 3}}) {
+        const auto& port = block.inputs[index];
+        EXPECT_EQ(port.schema_version, 1);
+        EXPECT_EQ(port.collection_kind, "fixed");
+        EXPECT_EQ(port.fixed_extent, extent);
+        EXPECT_EQ(port.cardinality_kind, gr4cp::domain::BlockPortCardinalityKind::Fixed);
+        EXPECT_EQ(port.type, "float32");
+        EXPECT_EQ(port.current_port_count, extent);
+        EXPECT_EQ(port.min_port_count, extent);
+        EXPECT_EQ(port.max_port_count, extent);
+        EXPECT_FALSE(port.count_source);
+        EXPECT_FALSE(port.size_parameter);
+    }
+    const auto& events = block.inputs.back();
+    EXPECT_EQ(events.collection_kind, "single");
+    EXPECT_EQ(events.port_kind, "message");
+    EXPECT_EQ(events.is_synchronous, true);
+    EXPECT_FALSE(events.fixed_extent);
+    const auto& empty = block.outputs.at(0);
+    EXPECT_EQ(empty.type, "uint32");
+    EXPECT_EQ(empty.collection_kind, "dynamic");
+    EXPECT_EQ(empty.count_source, "snapshot");
+    EXPECT_EQ(empty.is_optional, false);
+    EXPECT_EQ(empty.is_synchronous, false);
+    EXPECT_FALSE(empty.fixed_extent);
+}
+
+TEST(Gr4BlockCatalogProviderTest, MissingOrUnsupportedSchemaNeverGuessesAnEmptyTypeFromTheId) {
+    const auto absent = reflect_fixture([](gr::property_map) -> std::unique_ptr<gr::BlockModel> {
+        return std::make_unique<gr::BlockWrapper<SchemaFixture>>();
+    }, []() -> const std::shared_ptr<const gr::settings::detail::DeclarationTable>& {
+        static const auto table = std::make_shared<const gr::settings::detail::DeclarationTable>(
+            gr::settings::detail::DeclarationTable{.blockType = "test::Fixture<float32>"});
+        return table;
+    });
+    const auto future = reflect_fixture([](gr::property_map) -> std::unique_ptr<gr::BlockModel> {
+        return std::make_unique<gr::BlockWrapper<SchemaFixture>>();
+    }, []() -> const std::shared_ptr<const gr::settings::detail::DeclarationTable>& {
+        static const auto table = [] {
+        gr::settings::detail::DeclarationTable instance{.blockType = "test::Fixture<float32>"};
+        instance.metadata["gr:port_schema"] = gr::property_map{
+            {"version", std::uint32_t{2}}, {"inputs", gr::property_map{{"one", fixed(1)}}},
+            {"outputs", gr::property_map{{"empty", declaration("uint32", "dynamic")}}},
+        };
+        return std::make_shared<const gr::settings::detail::DeclarationTable>(std::move(instance));
+        }();
+        return table;
+    });
+    EXPECT_EQ(absent, future);
+    EXPECT_TRUE(absent.outputs.at(0).type.empty());
+    EXPECT_FALSE(absent.outputs.at(0).is_optional.has_value());
+    EXPECT_FALSE(absent.inputs.at(0).schema_version);
+    EXPECT_EQ(absent.inputs.at(1).type, "float32");
+    EXPECT_EQ(absent.inputs.at(1).count_source, "snapshot");
+    EXPECT_EQ(absent.inputs.at(3).port_kind, "message");
+}
+
+TEST(Gr4BlockCatalogProviderTest, RejectsMalformedAndContradictoryEntriesIndependently) {
+    const auto block = reflect_fixture([](gr::property_map) -> std::unique_ptr<gr::BlockModel> {
+        return std::make_unique<gr::BlockWrapper<SchemaFixture>>();
+    }, []() -> const std::shared_ptr<const gr::settings::detail::DeclarationTable>& {
+        static const auto table = [] {
+        gr::settings::detail::DeclarationTable instance{.blockType = "test::Fixture<float32>"};
+        auto broken = declaration("uint32", "dynamic");
+        broken["is_optional"] = "false";
+        instance.metadata["gr:port_schema"] = gr::property_map{
+            {"version", std::uint32_t{1}},
+            {"inputs", gr::property_map{{"zero", fixed(UINT64_MAX)}, {"one", fixed(3)}, {"three", fixed(3)},
+                                        {"empty", declaration("float32", "dynamic")}}},
+            {"outputs", gr::property_map{{"empty", broken}, {"Empty", declaration("float32", "dynamic")}}},
+        };
+        return std::make_shared<const gr::settings::detail::DeclarationTable>(std::move(instance));
+        }();
+        return table;
+    });
+    EXPECT_FALSE(block.inputs.at(0).schema_version);
+    EXPECT_FALSE(block.inputs.at(1).fixed_extent);
+    EXPECT_EQ(block.inputs.at(1).current_port_count, 1);
+    EXPECT_EQ(block.inputs.at(2).fixed_extent, 3);
+    EXPECT_FALSE(block.outputs.at(0).schema_version);
+    EXPECT_TRUE(block.outputs.at(0).type.empty());
+}
+
 gr4cp::domain::BlockPortDescriptor collection(const char* name, int size = 0) {
     gr4cp::domain::BlockPortDescriptor port{name, "float32"};
     port.cardinality_kind = gr4cp::domain::BlockPortCardinalityKind::Dynamic;
@@ -341,7 +527,7 @@ TEST(Gr4BlockCatalogProviderTest, DynamicPortCollectionsExposeCollectionMetadata
 
     std::vector<gr4cp::domain::BlockDescriptor> blocks;
     try {
-        blocks.push_back(provider.observeDefaultInstance("gr::blocks::math::Add<float32>"));
+        blocks = provider.list();
     } catch (const gr4cp::catalog::CatalogLoadError& error) {
         GTEST_SKIP() << error.what();
     }
@@ -361,7 +547,8 @@ TEST(Gr4BlockCatalogProviderTest, DynamicPortCollectionsExposeCollectionMetadata
     EXPECT_EQ(port_it->name, "in");
     EXPECT_FALSE(port_it->type.empty());
     EXPECT_EQ(port_it->cardinality_kind, gr4cp::domain::BlockPortCardinalityKind::Dynamic);
-    EXPECT_TRUE(port_it->current_port_count.has_value());
+    EXPECT_FALSE(port_it->current_port_count);
+    EXPECT_EQ(port_it->expected_port_count, 1);
     EXPECT_EQ(port_it->count_source, "setting");
     EXPECT_EQ(port_it->min_port_count, 1);
     EXPECT_EQ(port_it->max_port_count, 32);

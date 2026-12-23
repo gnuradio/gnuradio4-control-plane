@@ -241,80 +241,120 @@ std::optional<int> count_value(const gr::property_map& meta, const std::string& 
     return result;
 }
 
-
-std::string trim_copy(std::string_view value) {
-    const auto first = value.find_first_not_of(" \t\n\r");
-    if (first == std::string_view::npos) {
-        return "";
-    }
-    const auto last = value.find_last_not_of(" \t\n\r");
-    return std::string(value.substr(first, last - first + 1));
+template<typename T>
+const T* schema_field(const gr::property_map& map, std::string_view key) {
+    const auto it = map.find(key);
+    return it == map.end() ? nullptr : it->second.get_if<T>();
 }
 
-std::optional<std::string> infer_collection_element_type(std::string_view block_id) {
-    const auto open = block_id.find('<');
-    const auto close = block_id.rfind('>');
-    if (open == std::string_view::npos || close == std::string_view::npos || close <= open + 1) {
-        return std::nullopt;
+const gr::property_map* port_schema(const gr::property_map& meta) {
+    const auto* schema = schema_field<gr::property_map>(meta, "gr:port_schema");
+    if (!schema) {
+        return nullptr;
     }
+    const auto* version = schema_field<std::uint32_t>(*schema, "version");
+    if (!version || *version != 1 || !schema_field<gr::property_map>(*schema, "inputs") ||
+        !schema_field<gr::property_map>(*schema, "outputs")) {
+        return nullptr;
+    }
+    return schema;
+}
 
-    std::string_view args = block_id.substr(open + 1, close - open - 1);
-    std::size_t depth = 0;
-    for (std::size_t index = 0; index < args.size(); ++index) {
-        const char ch = args[index];
-        if (ch == '<') {
-            ++depth;
-        } else if (ch == '>') {
-            if (depth > 0) {
-                --depth;
-            }
-        } else if (ch == ',' && depth == 0) {
-            args = args.substr(0, index);
-            break;
+void apply_declaration(domain::BlockPortDescriptor& port, const gr::property_map& entry) {
+    const auto type = parameter_meta_string(entry, "", "type");
+    const auto shape = parameter_meta_string(entry, "", "collection_kind");
+    const auto kind = parameter_meta_string(entry, "", "port_kind");
+    const auto* optional = schema_field<bool>(entry, "is_optional");
+    const auto* synchronous = schema_field<bool>(entry, "is_synchronous");
+    const bool single = port.cardinality_kind == domain::BlockPortCardinalityKind::Fixed;
+
+    // A malformed declaration must not overwrite observations or turn a collection into a scalar.
+    if (!type || type->empty() || (!port.type.empty() && port.type != *type) ||
+        (shape != "single" && shape != "fixed" && shape != "dynamic") || (shape == "single") != single ||
+        (kind != "stream" && kind != "message") || !optional || !synchronous ||
+        (port.port_kind && port.port_kind != kind) || (port.is_optional && port.is_optional != *optional) ||
+        (port.is_synchronous && port.is_synchronous != *synchronous)) {
+        return;
+    }
+    if (shape == "fixed") {
+        const auto* extent = schema_field<std::uint64_t>(entry, "fixed_extent");
+        if (!extent || !std::in_range<int>(*extent) || (port.current_port_count && port.current_port_count != static_cast<int>(*extent))) {
+            return;
         }
+        port.cardinality_kind = domain::BlockPortCardinalityKind::Fixed;
+        port.fixed_extent = static_cast<int>(*extent);
+        port.min_port_count = port.max_port_count = port.fixed_extent;
+    } else if (entry.contains("fixed_extent")) {
+        return;
     }
-
-    const auto type = trim_copy(args);
-    if (type.empty()) {
-        return std::nullopt;
-    }
-    return type;
+    port.schema_version = 1;
+    port.collection_kind = shape;
+    port.type = *type;
+    port.port_kind = kind;
+    port.is_optional = *optional;
+    port.is_synchronous = *synchronous;
 }
 
-domain::BlockPortDescriptor to_port_descriptor(const gr::BlockModel::DynamicPortOrCollection& port_or_collection,
-                                               std::string_view block_id) {
-    return std::visit(
-        [&](const auto& item) -> domain::BlockPortDescriptor {
-            using T = std::decay_t<decltype(item)>;
-            if constexpr (std::same_as<T, gr::DynamicPort>) {
-                domain::BlockPortDescriptor descriptor;
-                descriptor.name = std::string(item.metaInfo.name);
-                descriptor.type = item.typeName();
-                descriptor.cardinality_kind = domain::BlockPortCardinalityKind::Fixed;
-                descriptor.current_port_count = 1;
-                descriptor.min_port_count = 1;
-                descriptor.max_port_count = 1;
-                return descriptor;
-            } else {
-                domain::BlockPortDescriptor descriptor;
-                descriptor.name = std::string(item.name);
-                descriptor.type = item.ports.empty() ? infer_collection_element_type(block_id).value_or("")
-                                                     : std::string(item.ports.front().typeName());
-                descriptor.cardinality_kind = domain::BlockPortCardinalityKind::Dynamic;
-                if (std::in_range<int>(item.ports.size())) {
-                    descriptor.current_port_count = static_cast<int>(item.ports.size());
-                }
-                return descriptor;
-            }
-        },
-        port_or_collection);
+std::vector<domain::BlockPortDescriptor> declared_ports(const gr::property_map* schema, std::string_view direction) {
+    std::vector<domain::BlockPortDescriptor> result;
+    const auto* entries = schema ? schema_field<gr::property_map>(*schema, direction) : nullptr;
+    if (!entries) return result;
+    for (const auto& [name, value] : *entries) {
+        const auto* entry = value.get_if<gr::property_map>();
+        if (!entry) continue;
+        domain::BlockPortDescriptor port;
+        port.name = name;
+        const auto shape = parameter_meta_string(*entry, "", "collection_kind");
+        if (shape != "single") port.cardinality_kind = domain::BlockPortCardinalityKind::Dynamic;
+        apply_declaration(port, *entry);
+        if (!port.schema_version) continue;
+        if (shape == "single") port.min_port_count = port.max_port_count = 1;
+        result.push_back(std::move(port));
+    }
+    // Direction maps are unordered. Older producers can omit the descriptor index.
+    std::ranges::sort(result, {}, [&](const auto& port) {
+        const auto& entry = *entries->find(port.name)->second.template get_if<gr::property_map>();
+        const auto* index = schema_field<std::uint64_t>(entry, "index");
+        return std::pair{index ? *index : UINT64_MAX, std::string_view(port.name)};
+    });
+    return result;
 }
 
-std::vector<domain::BlockPortDescriptor> to_ports(const gr::BlockModel::DynamicPorts& ports, std::string_view block_id) {
+void observe_port(domain::BlockPortDescriptor& descriptor, gr::DynamicPort& port) {
+    descriptor.type = port.typeName();
+    descriptor.port_kind = gr::port::isStream(port.portMaskInfo()) ? "stream" : "message";
+    descriptor.is_optional = port.isOptional();
+    descriptor.is_synchronous = port.isSynchronous();
+}
+
+std::vector<domain::BlockPortDescriptor> to_ports(gr::BlockModel::DynamicPorts& ports,
+                                                 const gr::property_map* schema,
+                                                 std::string_view direction) {
+    const auto* entries = schema ? schema_field<gr::property_map>(*schema, direction) : nullptr;
     std::vector<domain::BlockPortDescriptor> descriptors;
     descriptors.reserve(ports.size());
-    for (const auto& port : ports) {
-        descriptors.push_back(to_port_descriptor(port, block_id));
+    for (auto& item : ports) {
+        auto& port = descriptors.emplace_back();
+        if (auto* single = std::get_if<gr::DynamicPort>(&item)) {
+            port.name = single->metaInfo.name;
+            observe_port(port, *single);
+            port.current_port_count = port.min_port_count = port.max_port_count = 1;
+        } else {
+            auto& collection = std::get<gr::BlockModel::NamedPortCollection>(item);
+            port.name = collection.name;
+            if (!collection.ports.empty()) {
+                observe_port(port, collection.ports.front());
+            }
+            port.cardinality_kind = domain::BlockPortCardinalityKind::Dynamic;
+            if (std::in_range<int>(collection.ports.size())) {
+                port.current_port_count = static_cast<int>(collection.ports.size());
+            }
+        }
+        if (entries) {
+            if (const auto* entry = schema_field<gr::property_map>(*entries, port.name)) {
+                apply_declaration(port, *entry);
+            }
+        }
     }
     return descriptors;
 }
@@ -416,16 +456,19 @@ gr::RegisteredTypeDescription registered_type(gr::PluginLoader& loader, const st
 
 domain::BlockDescriptor describe_registered_block(const gr::RegisteredTypeDescription& type, const std::string& id) {
     const auto& declarations = *type.declarations;
-    return {
+    const auto* schema = port_schema(declarations);
+    domain::BlockDescriptor descriptor{
         .id = id,
         .canonical_type = type.canonicalName,
         .name = derive_name_from_id(id),
         .category = detail::derive_category_from_block_id(id),
         .summary = parameter_meta_string(declarations, "", "description").value_or(""),
-        .inputs = {},
-        .outputs = {},
+        .inputs = declared_ports(schema, "inputs"),
+        .outputs = declared_ports(schema, "outputs"),
         .parameters = to_parameters(declarations),
     };
+    detail::resolve_collection_counts(descriptor, declarations);
+    return descriptor;
 }
 
 // Deliberate default-instance enrichment; no lifecycle initialization or start.
@@ -439,11 +482,12 @@ domain::BlockDescriptor reflect_block(gr::PluginLoader& loader, const std::strin
     const auto& block = *instantiated;
     (void)block->check({});
     const auto& declarations = *type.declarations;
+    const auto* schema = port_schema(declarations);
     const auto writable = block->writableMembers();
     descriptor.name = block_name(*block, id);
     descriptor.parameters = to_parameters(declarations, gr::settings::heldValues(block->get()), &writable);
-    descriptor.inputs = to_ports(block->dynamicInputPorts(), id);
-    descriptor.outputs = to_ports(block->dynamicOutputPorts(), id);
+    descriptor.inputs = to_ports(block->dynamicInputPorts(), schema, "inputs");
+    descriptor.outputs = to_ports(block->dynamicOutputPorts(), schema, "outputs");
     detail::resolve_collection_counts(descriptor, declarations);
     return descriptor;
 }
@@ -465,6 +509,12 @@ domain::BlockPortDescriptor parse_port_descriptor(const nlohmann::json& value) {
             field = it->get<T>();
         }
     };
+    read("schema_version", port.schema_version);
+    read("collection_kind", port.collection_kind);
+    read("fixed_extent", port.fixed_extent);
+    read("port_kind", port.port_kind);
+    read("is_optional", port.is_optional);
+    read("is_synchronous", port.is_synchronous);
     read("current_port_count", port.current_port_count);
     read("expected_port_count", port.expected_port_count);
     read("min_port_count", port.min_port_count);
