@@ -1092,7 +1092,7 @@ connections:
 }
 
 // The stream keys of a block that declares only the binding's settings, flat or nested under `stream`, reach none of
-// its settings. The block starts with the keys in its meta_information, and the stream descriptor keeps the id and the
+// its settings or declarations. The session keeps the id and the
 // payload format the graph names.
 TEST_F(Gr4RuntimeManagerTest, StreamKeysReachNoBlockSetting) {
     gr4cp::test::register_test_blocks();
@@ -1104,6 +1104,9 @@ TEST_F(Gr4RuntimeManagerTest, StreamKeysReachNoBlockSetting) {
       sample_rate: 1000.0
       chunk_size: 32
   - id: "gr4cp::test::BoundStreamSink"
+    meta_information:
+      stream_id: "external-annotation"
+      chain: {{mode: iq, taps: true}}
     parameters:
       name: "sink0"
 {}connections:
@@ -1137,20 +1140,11 @@ TEST_F(Gr4RuntimeManagerTest, StreamKeysReachNoBlockSetting) {
         EXPECT_FALSE(settings.at("endpoint").value_or(std::string()).empty()) << form;
 
         runtime_.stop(session);
-        if (std::string_view(form) == "flat") {
-            ASSERT_TRUE(meta_information.contains("stream_id")) << form;
-            EXPECT_EQ(meta_information.at("stream_id").value_or(std::string()), "scope") << form;
-            ASSERT_TRUE(meta_information.contains("payload_format")) << form;
-            EXPECT_EQ(meta_information.at("payload_format").value_or(std::string()), "series-window-json-v1") << form;
-        } else {
-            ASSERT_TRUE(meta_information.contains("stream")) << form;
-            const auto* stream = meta_information.at("stream").get_if<gr::property_map>();
-            ASSERT_NE(stream, nullptr) << form;
-            ASSERT_TRUE(stream->contains("id")) << form;
-            EXPECT_EQ(stream->at("id").value_or(std::string()), "scope") << form;
-            ASSERT_TRUE(stream->contains("payload_format")) << form;
-            EXPECT_EQ(stream->at("payload_format").value_or(std::string()), "series-window-json-v1") << form;
+        for (const auto* key : {"stream", "payload_format"}) {
+            EXPECT_FALSE(meta_information.contains(key)) << form << ": " << key;
         }
+        EXPECT_EQ(meta_information.at("stream_id").value_or(std::string()), "external-annotation");
+        EXPECT_TRUE(meta_information.contains("chain"));
         runtime_.destroy(session);
     }
 }
@@ -1350,6 +1344,37 @@ TEST_F(Gr4RuntimeManagerTest, ImmediateSettingsUpdateAnswersWithinTheCall) {
     const auto settings = read_setting_until(runtime_, session, "src0", "amplitude", 0.5F);
     EXPECT_EQ(settings.at("amplitude").value_or(0.0F), 0.5F);
 
+    runtime_.stop(session);
+    runtime_.destroy(session);
+}
+
+TEST_F(Gr4RuntimeManagerTest, ChangedStoppedSettingRejectsWholePatchButSameValueAllowsLiveChange) {
+    gr4cp::test::register_test_blocks();
+    auto session = make_session("runtime_stopped_setting", R"(blocks:
+  - id: "gr4cp::test::LimitedSource"
+    parameters:
+      name: "src0"
+  - id: "gr::blocks::basic::NullSink<float32>"
+    parameters:
+      name: "sink0"
+connections:
+  - ["src0", 0, "sink0", 0]
+)");
+    runtime_.prepare(session);
+    runtime_.start(session);
+    const auto patch = [&](int mode) {
+        runtime_.set_block_settings(session, "src0", {{"mode", mode}, {"gain", 0.75F}},
+                                    gr4cp::runtime::BlockSettingsMode::Staged);
+    };
+    EXPECT_THROW(patch(2), gr4cp::runtime::SettingsRefusedError);
+    const auto before = runtime_.get_block_settings(session, "src0");
+    EXPECT_EQ(before.at("gain").value_or(0.0F), 0.5F);
+    EXPECT_EQ(before.at("mode").value_or(0), 1);
+
+    EXPECT_NO_THROW(patch(1));
+    const auto after = read_setting_until(runtime_, session, "src0", "gain", 0.75F);
+    EXPECT_EQ(after.at("gain").value_or(0.0F), 0.75F);
+    EXPECT_EQ(after.at("mode").value_or(0), 1);
     runtime_.stop(session);
     runtime_.destroy(session);
 }
