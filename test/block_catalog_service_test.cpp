@@ -79,7 +79,7 @@ TEST_F(BlockCatalogServiceTest, GetReturnsBlockById) {
     ASSERT_EQ(block.inputs.size(), 2U);
     EXPECT_EQ(block.inputs[0].name, "in0");
     ASSERT_EQ(block.parameters.size(), 1U);
-    EXPECT_EQ(std::get<double>(block.parameters[0].default_value), 1.0);
+    EXPECT_EQ(block.parameters[0].default_value, 1.0);
 }
 
 TEST_F(BlockCatalogServiceTest, ListCollapsesAliasShapeDuplicatesButKeepsExactLookup) {

@@ -1,6 +1,8 @@
 #pragma once
 
-#include <map>
+#include <nlohmann/json.hpp>
+
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <utility>
@@ -9,7 +11,8 @@
 
 namespace gr4cp::domain {
 
-using BlockParameterDefault = std::variant<std::nullptr_t, bool, int, double, std::string>;
+// Catalog defaults use JSON for the shared catalog serializer.
+using BlockParameterDefault = nlohmann::json;
 
 enum class BlockPortCardinalityKind {
     Fixed = 0,
@@ -21,11 +24,11 @@ struct BlockPortDescriptor {
     std::string type;
     BlockPortCardinalityKind cardinality_kind{BlockPortCardinalityKind::Fixed};
     std::optional<int> current_port_count;
-    std::optional<int> render_port_count;
     std::optional<int> min_port_count;
     std::optional<int> max_port_count;
     std::optional<std::string> size_parameter;
-    std::optional<std::string> handle_name_template;
+
+    bool operator==(const BlockPortDescriptor&) const = default;
 
     BlockPortDescriptor() = default;
 
@@ -36,16 +39,15 @@ struct BlockParameterDescriptor {
     std::string name;
     std::string type;
     bool required{false};
-    BlockParameterDefault default_value{nullptr};
+    BlockParameterDefault default_value = nullptr;
+    bool runtime_default = false;
     std::string summary;
     std::optional<std::string> runtime_mutability;
     std::optional<std::string> value_kind;
     std::optional<std::vector<std::string>> enum_choices;
     std::optional<std::string> enum_type;
-    std::map<std::string, std::string> enum_labels;
-    std::optional<std::string> enum_source;
-    std::optional<std::string> ui_hint;
-    std::optional<bool> allow_custom_value;
+
+    bool operator==(const BlockParameterDescriptor&) const = default;
 
     BlockParameterDescriptor() = default;
 
@@ -70,10 +72,8 @@ struct BlockDescriptor {
     std::vector<BlockPortDescriptor> inputs;
     std::vector<BlockPortDescriptor> outputs;
     std::vector<BlockParameterDescriptor> parameters;
-};
 
-bool operator==(const BlockPortDescriptor& left, const BlockPortDescriptor& right);
-bool operator==(const BlockParameterDescriptor& left, const BlockParameterDescriptor& right);
-bool operator==(const BlockDescriptor& left, const BlockDescriptor& right);
+    bool operator==(const BlockDescriptor&) const = default;
+};
 
 }  // namespace gr4cp::domain
