@@ -177,11 +177,9 @@ public:
                     port.type = "float32";
                     port.cardinality_kind = gr4cp::domain::BlockPortCardinalityKind::Dynamic;
                     port.current_port_count = 2;
-                    port.render_port_count = 2;
                     port.min_port_count = 1;
                     port.max_port_count = 32;
                     port.size_parameter = "n_inputs";
-                    port.handle_name_template = "in#${index}";
                     return port;
                 }()},
                 .outputs = {{"out", "float32"}},
@@ -189,7 +187,6 @@ public:
                     gr4cp::domain::BlockParameterDescriptor parameter("scale", "float", false, 1.0, "Scale factor");
                     parameter.runtime_mutability = "mutable";
                     parameter.value_kind = "scalar";
-                    parameter.ui_hint = "advanced";
                     return parameter;
                 }()},
             },
@@ -205,11 +202,9 @@ public:
                     port.type = "float";
                     port.cardinality_kind = gr4cp::domain::BlockPortCardinalityKind::Dynamic;
                     port.current_port_count = 3;
-                    port.render_port_count = 3;
                     port.min_port_count = 1;
                     port.max_port_count = 32;
                     port.size_parameter = "n_inputs";
-                    port.handle_name_template = "in#${index}";
                     return port;
                 }()},
                 .outputs = {{"out", "float"}},
@@ -237,7 +232,6 @@ public:
                     gr4cp::domain::BlockParameterDescriptor parameter("scale", "float", false, 1.0, "Scale factor");
                     parameter.runtime_mutability = "mutable";
                     parameter.value_kind = "scalar";
-                    parameter.ui_hint = "advanced";
                     return parameter;
                 }()},
             },
@@ -2303,7 +2297,8 @@ TEST_F(RealRuntimeHttpApiTest, VectorAndComplexSettingsPatchApplies) {
 
     const auto patched = client->Post(("/sessions/" + id + "/blocks/vector0/settings").c_str(),
                                       R"({"gains":[0.5, 4, 0.25],"antennas":["A"],"correction":{"real":0.0,"imag":2.0},)"
-                                      R"("taps":[{"real":0.5,"imag":-0.5},{"real":0.25,"imag":0}]})",
+                                      R"("taps":[{"real":0.5,"imag":-0.5},{"real":0.25,"imag":0}],)"
+                                      R"("details":{"real":1,"imag":2}})",
                                       "application/json");
     ASSERT_TRUE(patched);
     ASSERT_EQ(patched->status, 200) << patched->body;
@@ -2323,12 +2318,29 @@ TEST_F(RealRuntimeHttpApiTest, VectorAndComplexSettingsPatchApplies) {
     EXPECT_EQ(settings["correction"], nlohmann::json::parse(R"({"real": 0.0, "imag": 2.0})")) << settings.dump();
     EXPECT_EQ(settings["taps"], nlohmann::json::parse(R"([{"real": 0.5, "imag": -0.5}, {"real": 0.25, "imag": 0.0}])"))
         << settings.dump();
+    EXPECT_EQ(settings["details"], nlohmann::json::parse(R"({"real":"1","imag":"2"})"));
 
     const auto refused = client->Post(("/sessions/" + id + "/blocks/vector0/settings").c_str(),
                                       R"({"gains":[1.0, "loud"]})",
                                       "application/json");
     ASSERT_TRUE(refused);
     EXPECT_EQ(refused->status, 400) << refused->body;
+
+    // Core owns precision conversion. A finite double that cannot fit in a
+    // float must be refused instead of being narrowed to infinity by the host.
+    const auto overflow = client->Post(("/sessions/" + id + "/blocks/vector0/settings").c_str(),
+                                       R"({"correction":{"real":1e100,"imag":0},"gains":[9.0]})",
+                                       "application/json");
+    ASSERT_TRUE(overflow);
+    EXPECT_EQ(overflow->status, 400) << overflow->body;
+    const auto rename = client->Post(("/sessions/" + id + "/blocks/vector0/settings").c_str(),
+                                     R"({"name":"renamed","gains":[9.0]})", "application/json");
+    ASSERT_TRUE(rename);
+    EXPECT_EQ(rename->status, 400) << rename->body;
+    const auto unchanged = client->Get(("/sessions/" + id + "/blocks/vector0/settings").c_str());
+    ASSERT_TRUE(unchanged);
+    ASSERT_EQ(unchanged->status, 200) << unchanged->body;
+    EXPECT_EQ(parse_json(unchanged)["settings"]["gains"], expected_gains);
 }
 
 TEST_F(HttpApiTest, SequentialRequestsDoNotKeepFinishedConnectionThreads) {
@@ -2476,11 +2488,11 @@ TEST_F(HttpApiTest, GetBlockByIdIncludesDynamicCollectionMetadata) {
     const auto& input = body["inputs"][0];
     EXPECT_EQ(input["cardinality_kind"], "dynamic");
     EXPECT_EQ(input["current_port_count"], 3);
-    EXPECT_EQ(input["render_port_count"], 3);
+    EXPECT_FALSE(input.contains("render_port_count"));
+    EXPECT_FALSE(input.contains("handle_name_template"));
     EXPECT_EQ(input["min_port_count"], 1);
     EXPECT_EQ(input["max_port_count"], 32);
     EXPECT_EQ(input["size_parameter"], "n_inputs");
-    EXPECT_EQ(input["handle_name_template"], "in#${index}");
 }
 
 TEST_F(HttpApiTest, GetBlockByIdIncludesExtendedParameterMetadataWhenAvailable) {
@@ -2493,13 +2505,13 @@ TEST_F(HttpApiTest, GetBlockByIdIncludesExtendedParameterMetadataWhenAvailable) 
     ASSERT_EQ(body["parameters"].size(), 1U);
     const auto& parameter = body["parameters"][0];
     ASSERT_TRUE(parameter.contains("summary"));
+    EXPECT_FALSE(parameter.contains("visible"));
+    EXPECT_FALSE(parameter.contains("ui_hint"));
     ASSERT_TRUE(parameter.contains("runtime_mutability"));
     ASSERT_TRUE(parameter.contains("value_kind"));
-    ASSERT_TRUE(parameter.contains("ui_hint"));
     EXPECT_EQ(parameter["summary"], "Scale factor");
     EXPECT_EQ(parameter["runtime_mutability"], "mutable");
     EXPECT_EQ(parameter["value_kind"], "scalar");
-    EXPECT_EQ(parameter["ui_hint"], "advanced");
     EXPECT_FALSE(parameter.contains("enum_labels"));
     EXPECT_FALSE(parameter.contains("enum_source"));
     EXPECT_FALSE(parameter.contains("allow_custom_value"));
@@ -2518,7 +2530,6 @@ TEST_F(HttpApiTest, GetBlockByIdOmitsUnknownExtendedParameterMetadata) {
     EXPECT_FALSE(parameter.contains("value_kind"));
     EXPECT_FALSE(parameter.contains("enum_labels"));
     EXPECT_FALSE(parameter.contains("enum_source"));
-    EXPECT_FALSE(parameter.contains("ui_hint"));
     EXPECT_FALSE(parameter.contains("allow_custom_value"));
 }
 

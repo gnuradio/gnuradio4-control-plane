@@ -183,7 +183,7 @@ struct BoundStreamSink : gr::Block<BoundStreamSink> {
 
     void start() {
         std::lock_guard lock(started_mutex_);
-        started_meta_information_ = this->meta_information.value;
+        started_meta_information_ = this->metaInformation();
         started_changed_.notify_all();
     }
 
@@ -382,8 +382,9 @@ struct VectorSettingsSource : gr::Block<VectorSettingsSource> {
         std::vector<std::string> antennas{"RX", "TX"};
         std::complex<float> correction{1.0F, -0.5F};
         std::vector<std::complex<float>> taps{{1.0F, 0.0F}};
+        gr::property_map details{};
 
-        GR_MAKE_REFLECTABLE(Settings, gains, antennas, correction, taps);
+        GR_MAKE_REFLECTABLE(Settings, gains, antennas, correction, taps, details);
     } settings;
 
     GR_MAKE_REFLECTABLE(VectorSettingsSource, out, settings);

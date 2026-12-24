@@ -18,9 +18,24 @@ namespace {
 
 using Json = nlohmann::json;
 
-class EmptyBlockCatalogProvider final : public gr4cp::catalog::BlockCatalogProvider {
+class TestBlockCatalogProvider final : public gr4cp::catalog::BlockCatalogProvider {
 public:
-    std::vector<gr4cp::domain::BlockDescriptor> list() const override { return {}; }
+    std::vector<gr4cp::domain::BlockDescriptor> list() const override {
+        gr4cp::domain::BlockPortDescriptor port("inputs", "float32");
+        port.cardinality_kind = gr4cp::domain::BlockPortCardinalityKind::Dynamic;
+        port.count_source = "setting";
+        port.size_parameter = "width";
+        port.current_port_count = 0;
+        port.max_port_count = 32;
+        gr4cp::domain::BlockDescriptor block;
+        block.id = "selector";
+        block.inputs.push_back(port);
+        block.outputs.emplace_back("outputs", "uint32");
+        block.parameters.emplace_back("width", "int", false, 0, "Inputs");
+        auto& device = block.parameters.emplace_back("device", "string", false, nullptr, "Device");
+        device.runtime_default = true;
+        return {block};
+    }
 };
 
 class EmptySchedulerCatalogProvider final : public gr4cp::catalog::SchedulerCatalogProvider {
@@ -66,7 +81,7 @@ protected:
 
     gr4cp::storage::InMemorySessionRepository repository;
     gr4cp::runtime::StubRuntimeManager runtime;
-    EmptyBlockCatalogProvider blocks;
+    TestBlockCatalogProvider blocks;
     EmptySchedulerCatalogProvider schedulers;
     gr4cp::app::SessionService sessions{repository, runtime};
     gr4cp::app::SessionStreamService streams;
@@ -77,6 +92,39 @@ protected:
     gr4cp::api::HttpServer http_server{sessions, streams, block_catalog, scheduler_catalog, settings};
     std::jthread http_thread;
 };
+
+TEST_F(WasmApiTest, PortAndParameterDeclarationsMatchHttpForListAndDetail) {
+    const auto port = http_server.bind_to_any_port("127.0.0.1");
+    ASSERT_GT(port, 0);
+    http_thread = std::jthread([this]() { http_server.listen_after_bind(); });
+    httplib::Client client("127.0.0.1", port);
+    for (const std::string path : {"/blocks", "/blocks/selector"}) {
+        const auto http = client.Get(path);
+        ASSERT_TRUE(http);
+        ASSERT_EQ(http->status, 200);
+        const auto wasm = api.dispatch("GET", path, "");
+        ASSERT_EQ(wasm.status, 200);
+        const auto body = Json::parse(wasm.body);
+        EXPECT_EQ(body, Json::parse(http->body));
+        const auto& block = path == "/blocks" ? body.at(0) : body;
+        const auto& width = block.at("parameters").at(0);
+        EXPECT_EQ(width.at("default"), 0);
+        EXPECT_FALSE(width.contains("default_value"));
+        EXPECT_FALSE(width.contains("runtime_default"));
+        const auto& device = block.at("parameters").at(1);
+        EXPECT_EQ(device.at("runtime_default"), true);
+        EXPECT_TRUE(device.at("default").is_null());
+        EXPECT_FALSE(width.contains("runtime_mutability"));
+        const auto& input = block.at("inputs").at(0);
+        const auto& output = block.at("outputs").at(0);
+        EXPECT_FALSE(output.contains("count_source"));
+        EXPECT_EQ(input.at("count_source"), "setting");
+        EXPECT_EQ(input.at("size_parameter"), "width");
+        EXPECT_EQ(input.at("current_port_count"), 0);
+        EXPECT_EQ(input.at("max_port_count"), 32);
+        EXPECT_FALSE(input.contains("min_port_count"));
+    }
+}
 
 TEST_F(WasmApiTest, HealthIdentityIsAStableUuidAcrossDispatchers) {
     const auto health = api.dispatch("GET", "/healthz", "");
