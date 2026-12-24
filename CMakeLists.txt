@@ -10,6 +10,7 @@ include(GNUInstallDirs)
 
 option(USE_CCACHE "Use ccache if available" ON)
 option(ENABLE_TESTING "Build control-plane tests" ON)
+option(GR4CP_TEST_PORT_SCHEMA_V1 "Require real Core port schema v1 and matching Blocks plugins in catalog integration tests" OFF)
 
 option(GR4CP_ENABLE_GR4_CATALOG "Enable the required GNU Radio 4-backed block catalog provider" ON)
 
@@ -64,12 +65,12 @@ add_library(gr4cp_core
     src/app/scheduler_catalog_service.cpp
     src/app/session_stream_service.cpp
     src/catalog/static_block_catalog_provider.cpp
-    src/domain/block_catalog.cpp
     src/domain/scheduler_catalog.cpp
     src/domain/session.cpp
     src/domain/session_stream.cpp
     src/app/session_service.cpp
     src/runtime/gr4_runtime_manager.cpp
+    src/runtime/settings_json.cpp
     src/runtime/plugin_loader.cpp
     src/runtime/stream_binding_allocator.cpp
     src/runtime/stub_runtime_manager.cpp
@@ -305,6 +306,12 @@ if(NOT EMSCRIPTEN)
         PRIVATE
             GR4CP_PLUGIN_DIRECTORIES="${GR4CP_PLUGIN_DIRECTORIES}"
     )
+    if(GR4CP_TEST_PORT_SCHEMA_V1)
+        if(NOT GR4CP_HAVE_GNURADIO4)
+            message(FATAL_ERROR "GR4CP_TEST_PORT_SCHEMA_V1 requires the GR4 catalog")
+        endif()
+        target_compile_definitions(gr4cp_core_test PRIVATE GR4CP_TEST_PORT_SCHEMA_V1)
+    endif()
     add_dependencies(gr4cp_core_test gr4cp_broken_plugin)
 
     gtest_discover_tests(gr4cp_core_test

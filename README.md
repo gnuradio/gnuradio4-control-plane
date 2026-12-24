@@ -198,7 +198,7 @@ Supported authored transport values:
 - `http_poll`
 - `websocket`
 
-Authored stream metadata is read from graph block parameters. The preferred shape is nested under `parameters.stream`; compatibility flattened fields such as `stream_id`, `transport`, and `payload_format` are also accepted. The block needs to declare only `transport` and `endpoint`, which the runtime's binding sets. The nested `stream` map, and the flat `stream_id` and `payload_format` of a block that gets a binding, move under the block's `meta_information` before the graph loads, and none of them becomes a block setting.
+Authored stream metadata is read from graph block parameters. The preferred shape is nested under `parameters.stream`; compatibility flattened fields such as `stream_id`, `transport`, and `payload_format` are also accepted. The block needs to declare only `transport` and `endpoint`, which the runtime's binding sets. The nested `stream` map, and the flat `stream_id` and `payload_format` of a block that gets a binding, stay in the session plan and are removed from the runtime copy before the graph loads, and none of them becomes a block setting.
 
 Each descriptor includes:
 
@@ -238,7 +238,7 @@ curl -X POST 'http://127.0.0.1:8080/sessions/<id>/blocks/src0/settings?mode=imme
   -d '{"frequency":1250.0}'
 ```
 
-Request bodies must be JSON objects. Supported values are `null`, boolean, integer, floating point, string, array, and nested object values. An integer from 9223372036854775808 to 18446744073709551615 is refused with 400 naming the key. A larger integer, or one below the signed 64-bit range, is a floating-point value. The block converts each array element to its setting's element type. An object with exactly the two numbers `real` and `imag` is a complex value. A read returns a list setting as an array and a complex value in the same two-number form. A 64-bit integer, signed or unsigned, reads as its decimal string, such as `"18446744073709551615"`. A smaller integer reads as a number. A patch takes a 64-bit setting, or an element of a list of them, as its decimal string or as a number. A client sends an unsigned value above the signed 64-bit range as its decimal string. The block reads the string as a decimal integer, ignoring surrounding whitespace and a trailing `#` comment. A string it cannot read, or one outside the setting's range, is refused with 400 naming the key.
+Request bodies must be JSON objects. Supported values are `null`, boolean, integer, floating point, string, array, and nested object values. An integer from 9223372036854775808 to 18446744073709551615 is refused with 400 naming the key. A larger integer, or one below the signed 64-bit range, is a floating-point value. The block converts each array element to its setting's element type. An object with exactly the two numbers `real` and `imag` represents a complex value for a declared complex setting. Ordinary map settings retain these keys as map entries. A read returns a list setting as an array and a complex value in the same two-number form. A 64-bit integer, signed or unsigned, reads as its decimal string, such as `"18446744073709551615"`. A smaller integer reads as a number. A patch takes a 64-bit setting, or an element of a list of them, as its decimal string or as a number. A client sends an unsigned value above the signed 64-bit range as its decimal string. The block reads the string as a decimal integer, ignoring surrounding whitespace and a trailing `#` comment. A string it cannot read, or one outside the setting's range, is refused with 400 naming the key.
 
 Successful updates return:
 
@@ -281,10 +281,48 @@ curl http://127.0.0.1:8080/blocks/blocks.math.add_ff
 
 Catalog responses describe block IDs, names, categories, summaries, ports, and parameters. The catalog is independent of running sessions and is not runtime graph inspection.
 
-A block that fails while it is reflected is left out of the catalog rather than failing it. On Linux and macOS each
-block is reflected in a forked worker process, so that holds even for a block that crashes. Windows has no `fork()` and
-the WASM build has no processes, so there blocks are reflected in the server itself: a block that throws is still left
-out, but one that crashes stops the server.
+The HTTP catalog and both provider listing operations read registered declarations without
+constructing blocks. Core can initialize a settings temporary once per type in the
+catalog process. A null default means unavailable. When `runtime_default` is true,
+the effective value depends on runtime information. The default stays null even
+if observation sees a placeholder such as zero or an empty string.
+
+Only the explicit C++ operation
+`observeDefaultInstance(id)` constructs one block to inspect held settings and actual ports.
+It can fail independently of listing. Linux and macOS use a forked worker with a ten-second
+timeout. Windows and WASM contain exceptions in-process. Observation does not start a graph.
+
+For ports with `schema_version: 1`, `collection_kind` is `single`, `fixed` or `dynamic`.
+A single port uses its name directly. Collections use indexed endpoints such as
+`in#0`, even when `fixed_extent` is one. Empty collections have no endpoints
+but retain their declared element type.
+
+For dynamic collections, `count_source` identifies how to interpret the count. With `setting`,
+`size_parameter` names the exact setting that sizes this collection. Several collections can
+share a setting. When available, `expected_port_count` is the bounded declared default
+count. An explicit graph value overrides this prediction, including zero. Optional `min_port_count` and `max_port_count` are inclusive integer bounds.
+With `snapshot`, only the default instance's size is known. With `unknown`, the relationship
+could not be resolved. `current_port_count` is always an observation of the default instance.
+Zero is a valid count. Use the declared extent for fixed collections and the
+controlling setting's default when no value is supplied for a setting-sized collection.
+The catalog no longer emits `render_port_count`, `handle_name_template`, `ui_hint`
+or `visible`. Categories follow the registered namespace. Clients own grouping and
+display. The session reserves block names for routing.
+
+Use Core with plugin ABI 18 and rebuild the host and every plugin together.
+Core [#285](https://github.com/gnuradio/gnuradio4-core/pull/285) supplies structural
+port schema v1. Upgrade Studio and the control plane together for setting-based port
+counts. Deploy Studio with fixed-array support before or alongside the version
+1 port catalog, then refresh open Studio tabs.
+
+To verify the matched SDK and Blocks installation, configure with
+`-DENABLE_TESTING=ON -DGR4CP_TEST_PORT_SCHEMA_V1=ON` and run
+`ctest --test-dir <build> -R Gr4PortSchemaIntegrationTest --output-on-failure`.
+These tests require Core port schema v1 and matching plugins. They fail if the
+schema or installed Selector is missing.
+
+Keep saved scalar names and indexed endpoints unchanged. Reconnect any
+unindexed array wires to the intended elements in Studio.
 
 ## CLI
 
