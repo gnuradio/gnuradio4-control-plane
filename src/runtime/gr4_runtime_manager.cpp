@@ -419,8 +419,8 @@ bool move_bound_stream_keys_to_meta_information(gr::property_map& root,
 }
 
 // Returns the graph document the runtime loads: each block entry in the shape the graph loader reads, the stream keys
-// of `bindings` and every nested `stream` map moved under the block's meta_information, and each connection's ports as
-// indices or names.
+// of `bindings` and every nested `stream` map moved under the block's meta_information, each connection's ports as
+// indices or names, and no `graph_name` or `source_format`.
 std::string normalize_graph_content(std::string_view content, const std::vector<domain::RuntimeStreamBinding>& bindings) {
     const auto parsed = gr::pmt::yaml::deserialize(content);
     if (!parsed.has_value()) {
@@ -429,6 +429,11 @@ std::string normalize_graph_content(std::string_view content, const std::vector<
 
     auto root = *parsed;
     bool changed = false;
+
+    // The minimal JSON form carries two keys that the graph loader does not know.
+    for (const auto* key : {"graph_name", "source_format"}) {
+        changed = root.erase(std::pmr::string(key)) != 0 || changed;
+    }
 
     if (auto it = root.find("blocks"); it != root.end()) {
         if (auto* blocks = it->second.get_if<gr::Tensor<gr::pmt::Value>>(); blocks != nullptr) {
