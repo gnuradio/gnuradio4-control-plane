@@ -85,10 +85,19 @@ prefix, so they do not depend on the build tree.
 ./build/gr4cp_server
 ```
 
-The server listens on `0.0.0.0:8080` by default. Override the port with `GR4CP_PORT`:
+The server listens on `127.0.0.1:8080` by default. Only programs on the same machine reach it, through `127.0.0.1` or `localhost`. Override the port with `GR4CP_PORT`:
 
 ```bash
 GR4CP_PORT=8090 ./build/gr4cp_server
+```
+
+`GR4CP_HOST` names another address to listen on: an IP address or `localhost`. The server does not authenticate its
+clients, and a client can run any graph. `0.0.0.0` selects every IPv4 interface. `::` selects every IPv6 interface, and
+on Linux every IPv4 interface too. Clients on other machines or in a container need such an address, and so does a
+server that runs in a container:
+
+```bash
+GR4CP_HOST=0.0.0.0 ./build/gr4cp_server
 ```
 
 Launchers can request an available loopback port and receive the selected port
@@ -99,7 +108,7 @@ the port cannot be taken while startup is in progress:
 GR4CP_PORT=0 GR4CP_PORT_FILE=/tmp/gr4cp.port ./build/gr4cp_server
 ```
 
-`GR4CP_PORT_FILE` is only used when `GR4CP_PORT=0`.
+`GR4CP_PORT_FILE` is only used when `GR4CP_PORT=0`, and `GR4CP_HOST` only with any other port.
 
 `./build/gr4cp_server --help` prints the environment variables the server reads
 and its plugin directories in search order, and exits without starting. The

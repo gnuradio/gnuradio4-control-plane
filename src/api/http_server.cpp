@@ -573,6 +573,9 @@ std::optional<tcp::endpoint> endpoint_for_host(const std::string& host, const un
     if (host == "::") {
         return tcp::endpoint{tcp::v6(), port};
     }
+    if (host == "localhost") {
+        return tcp::endpoint{asio::ip::address_v4::loopback(), port};
+    }
 
     beast::error_code error;
     const auto address = asio::ip::make_address(host, error);

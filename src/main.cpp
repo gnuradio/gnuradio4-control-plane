@@ -85,6 +85,9 @@ void print_usage(std::ostream& output) {
               "Environment:\n"
               "  GR4CP_PORT                    port to listen on, 8080 by default; 0 selects a free\n"
               "                                loopback port\n"
+              "  GR4CP_HOST                    IP address or localhost to listen on, 127.0.0.1 by\n"
+              "                                default; 0.0.0.0 selects every IPv4 interface. Not\n"
+              "                                used when GR4CP_PORT=0\n"
               "  GR4CP_PORT_FILE               file that receives the port GR4CP_PORT=0 selected\n"
               "  GNURADIO4_PLUGIN_DIRECTORIES  colon-separated plugin directories, searched first\n"
               "  GR4CP_STREAM_STDIO            1 for line-buffered standard output\n"
@@ -174,13 +177,15 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        const std::string listen_host = requested_port == 0 ? "127.0.0.1" : "0.0.0.0";
+        const char* host_env = std::getenv("GR4CP_HOST");
+        const bool host_named = requested_port != 0 && host_env != nullptr && host_env[0] != '\0';
+        const std::string listen_host = host_named ? host_env : "127.0.0.1";
         std::cout << "Listening on " << listen_host << ':' << listen_port << '\n';
         const bool listened =
             requested_port == 0 ? server.listen_after_bind() : server.listen(listen_host, listen_port);
         if (!listened) {
             std::cerr << "gr4cp_server: HTTP server stopped because listen failed on " << listen_host << ':'
-                      << listen_port << '\n';
+                      << listen_port << (host_named ? "; GR4CP_HOST takes an IP address or localhost" : "") << '\n';
             return 1;
         }
         return 0;
