@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <limits>
 #include <future>
@@ -672,6 +673,9 @@ protected:
         }
 
         std::optional<gr4cp::domain::StreamRuntimePlan> active_stream_plan(const gr4cp::domain::Session& session) override {
+            if (on_stream_lookup) {
+                on_stream_lookup();
+            }
             const auto it = stream_bindings.find(session.id);
             if (it == stream_bindings.end() || it->second.empty()) {
                 return std::nullopt;
@@ -762,6 +766,7 @@ protected:
         std::exception_ptr set_exception;
         std::exception_ptr get_exception;
         std::exception_ptr stop_exception;
+        std::function<void()> on_stream_lookup;
         gr4cp::runtime::StreamBindingAllocator stream_allocator;
         std::unordered_map<std::string, std::vector<gr4cp::domain::RuntimeStreamBinding>> stream_bindings;
         std::unordered_map<std::string, std::string> stream_payloads;
@@ -2668,6 +2673,38 @@ TEST_F(HttpApiTest, AuthoredHttpStreamAppearsInSessionsListWithStreamsMetadata) 
     ASSERT_EQ(body[0]["streams"].size(), 1U);
     EXPECT_EQ(body[0]["streams"][0]["id"], "series0");
     EXPECT_EQ(body[0]["streams"][0]["transport"], "http_poll");
+}
+
+TEST_F(HttpApiTest, ListingSkipsSessionRemovedBeforeStreamLookup) {
+    create_running_session();
+    create_running_session();
+    const auto sessions = service.list();
+    ASSERT_EQ(sessions.size(), 2U);
+
+    // The first lookup runs after GET has taken its snapshot, before it looks up the second session.
+    runtime_manager.on_stream_lookup = [this, id = sessions[1].id] { service.remove(id); };
+
+    const auto response = client->Get("/sessions");
+    ASSERT_TRUE(response);
+    ASSERT_EQ(response->status, 200);
+    const auto body = parse_json(response);
+    ASSERT_TRUE(body.is_array());
+    ASSERT_EQ(body.size(), 1U);
+    EXPECT_EQ(body[0]["id"], sessions[0].id);
+
+    const auto detail = client->Get(("/sessions/" + sessions[1].id).c_str());
+    ASSERT_TRUE(detail);
+    EXPECT_EQ(detail->status, 404);
+}
+
+TEST_F(HttpApiTest, ListingPropagatesStreamLookupFailures) {
+    create_running_session();
+    runtime_manager.on_stream_lookup = [] { throw std::runtime_error("stream lookup failed"); };
+
+    const auto response = client->Get("/sessions");
+    ASSERT_TRUE(response);
+    EXPECT_EQ(response->status, 500);
+    EXPECT_EQ(parse_json(response)["error"]["code"], "runtime_error");
 }
 
 TEST_F(HttpApiTest, UnsupportedGraphOmitsStreamsMetadata) {

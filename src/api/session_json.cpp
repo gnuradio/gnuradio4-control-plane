@@ -1,5 +1,7 @@
 #include "session_json.hpp"
 
+#include "gr4cp/app/session_service.hpp"
+
 #include <array>
 #include <random>
 
@@ -88,12 +90,17 @@ Json session_to_json(const domain::Session& session, const std::optional<domain:
     return body;
 }
 
-Json sessions_to_json(const std::vector<domain::Session>& sessions,
-                      const std::vector<std::optional<domain::StreamRuntimePlan>>& stream_plans) {
+Json sessions_to_json(app::SessionService& service) {
     auto body = Json::array();
-    for (std::size_t index = 0; index < sessions.size(); ++index) {
-        const auto& plan = index < stream_plans.size() ? stream_plans[index] : std::optional<domain::StreamRuntimePlan>{};
-        body.push_back(session_to_json(sessions[index], plan));
+    for (const auto& session : service.list()) {
+        std::optional<domain::StreamRuntimePlan> plan;
+        try {
+            plan = service.active_stream_plan(session.id);
+        } catch (const app::NotFoundError&) {
+            // A concurrent DELETE can retire a listed session before its stream lookup.
+            continue;
+        }
+        body.push_back(session_to_json(session, plan));
     }
     return body;
 }

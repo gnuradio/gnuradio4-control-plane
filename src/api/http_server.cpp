@@ -391,13 +391,7 @@ void register_routes(httplib::Server& server,
 
     server.Get("/sessions", [&session_service](const httplib::Request&, httplib::Response& response) {
         execute(response, [&]() {
-            const auto sessions = session_service.list();
-            std::vector<std::optional<domain::StreamRuntimePlan>> stream_plans;
-            stream_plans.reserve(sessions.size());
-            for (const auto& session : sessions) {
-                stream_plans.push_back(session_service.active_stream_plan(session.id));
-            }
-            set_json_response(response, sessions_to_json(sessions, stream_plans));
+            set_json_response(response, sessions_to_json(session_service));
         });
     });
 

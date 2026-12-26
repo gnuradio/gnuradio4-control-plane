@@ -378,13 +378,7 @@ WasmResponse WasmApi::dispatch(const std::string& method, const std::string& tar
                     scheduler_to_json(scheduler_catalog_service_.get(decode_percent_encoded(matches[1].str()))));
             }
             if (path == "/sessions") {
-                const auto sessions = session_service_.list();
-                std::vector<std::optional<domain::StreamRuntimePlan>> stream_plans;
-                stream_plans.reserve(sessions.size());
-                for (const auto& session : sessions) {
-                    stream_plans.push_back(session_service_.active_stream_plan(session.id));
-                }
-                return json_response(sessions_to_json(sessions, stream_plans));
+                return json_response(sessions_to_json(session_service_));
             }
             if (std::regex_match(path, matches, session_http_stream_route())) {
                 const auto stream_response =
