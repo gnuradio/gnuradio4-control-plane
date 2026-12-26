@@ -288,6 +288,19 @@ if(NOT EMSCRIPTEN)
             ENVIRONMENT "GR4CP_SERVER_EXECUTABLE=$<TARGET_FILE:gr4cp_server>"
     )
 
+    if(UNIX AND GR4CP_HAVE_GNURADIO4)
+        find_package(Python3 3.11 QUIET COMPONENTS Interpreter)
+        if(Python3_Interpreter_FOUND)
+            add_library(GrShutdownBlocksShared MODULE test/shutdown_blocks.cpp)
+            target_link_libraries(GrShutdownBlocksShared PRIVATE ${GR4CP_GNURADIO4_TARGETS} Threads::Threads)
+            set_target_properties(GrShutdownBlocksShared PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/shutdown")
+            add_test(NAME ServerExecutableTest.Shutdown
+                COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test/server_shutdown.py"
+                    $<TARGET_FILE:gr4cp_server> $<TARGET_FILE_DIR:GrShutdownBlocksShared>)
+            set_tests_properties(ServerExecutableTest.Shutdown PROPERTIES TIMEOUT 240)
+        endif()
+    endif()
+
     add_library(gr4cp_broken_plugin MODULE
         test/broken_plugin.cpp
     )

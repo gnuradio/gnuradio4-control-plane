@@ -548,7 +548,7 @@ void write_response_and_close(tcp::socket& socket, http::response<http::string_b
     beast::error_code error;
     http::write(socket, response, error);
     socket.shutdown(tcp::socket::shutdown_both, error);
-    socket.close(error);
+    // The caller closes the socket after removing it from the shutdown set.
 }
 
 void write_json_error(tcp::socket& socket, const unsigned version, const ErrorDetails& details) {
@@ -778,7 +778,7 @@ struct gr4cp::api::HttpServer::Impl {
         return static_cast<int>(acceptor_->local_endpoint().port());
     }
 
-    bool listen(const std::string& host, const int port) {
+    bool listen(const std::string& host, const int port, std::stop_token shutdown) {
         ensure_internal_bound();
         const auto endpoint = endpoint_for_host(host, static_cast<unsigned short>(port));
         if (!endpoint.has_value()) {
@@ -807,10 +807,10 @@ struct gr4cp::api::HttpServer::Impl {
         if (error) {
             return false;
         }
-        return listen_after_bind();
+        return listen_after_bind(shutdown);
     }
 
-    bool listen_after_bind() {
+    bool listen_after_bind(std::stop_token shutdown) {
         std::lock_guard listener_lock(listener_mutex_);
         ensure_internal_bound();
         start_internal_server();
@@ -818,6 +818,10 @@ struct gr4cp::api::HttpServer::Impl {
         stopping_.store(false);
 
         while (!stopping_.load()) {
+            if (shutdown.stop_requested()) {
+                stop();
+                break;
+            }
             join_finished_connection_threads();
 
             beast::error_code error;
@@ -842,8 +846,8 @@ struct gr4cp::api::HttpServer::Impl {
             }
 
             std::lock_guard lock(connection_mutex_);
-            if (stopping_.load()) {
-                break;
+            if (stopping_.load() || shutdown.stop_requested()) {
+                continue;
             }
             auto& connection = connection_threads_.emplace_back();
             try {
@@ -883,7 +887,7 @@ struct gr4cp::api::HttpServer::Impl {
             }
         }
 
-        shut_down_reading_sockets();
+        shut_down_http_sockets();
 
         std::vector<std::shared_ptr<WebSocketBridge>> bridges;
         {
@@ -1004,10 +1008,10 @@ private:
         finished.clear();
     }
 
-    // Shuts down the sockets of the connections that are still reading their request. Their reads return at once.
-    void shut_down_reading_sockets() {
-        std::lock_guard lock(reading_mutex_);
-        for (const auto handle : reading_sockets_) {
+    // Shuts down the sockets of the connections still reading a request or writing a response.
+    void shut_down_http_sockets() {
+        std::lock_guard lock(http_mutex_);
+        for (const auto handle : http_sockets_) {
             ::shutdown(handle, SHUT_RDWR);
         }
     }
@@ -1017,7 +1021,7 @@ private:
         http::request<http::string_body> request;
         beast::error_code error;
         {
-            const ReadingRequest reading(*this, socket);
+            const PendingHttp reading(*this, socket);
             // stop() sets stopping_ before it shuts down the listed sockets. A socket listed after that pass
             // returns here unread.
             if (stopping_.load()) {
@@ -1025,7 +1029,7 @@ private:
             }
             http::read(socket, buffer, request, error);
         }
-        if (error) {
+        if (error || stopping_.load()) {
             return;
         }
 
@@ -1039,6 +1043,22 @@ private:
     }
 
     void proxy_http_request(tcp::socket socket, const http::request<http::string_body>& request) {
+        // Keep the connection open while the handler runs. Interrupt blocked writes during stop(),
+        // and let later replies use only the space immediately available in the send buffer.
+        const auto reply = [&](http::response<http::string_body>& response) {
+            const PendingHttp writing(*this, socket);
+            if (stopping_.load()) {
+                beast::error_code error;
+                socket.non_blocking(true, error);
+                if (error) {
+                    return;
+                }
+            }
+            write_response_and_close(socket, response);
+        };
+        if (stopping_.load()) {
+            return;
+        }
         static constexpr auto kInternalRouteReadTimeout = std::chrono::seconds(45);
 
         httplib::Client client("127.0.0.1", internal_port_);
@@ -1077,7 +1097,7 @@ private:
                 response.body() = "method not allowed";
                 response.keep_alive(false);
                 response.prepare_payload();
-                write_response_and_close(socket, response);
+                reply(response);
                 return;
             }
         }
@@ -1091,14 +1111,14 @@ private:
                 Json{{"error", {{"code", "bad_gateway"}, {"message", "failed to reach internal HTTP route: " + error}}}}.dump();
             response.keep_alive(false);
             response.prepare_payload();
-            write_response_and_close(socket, response);
+            reply(response);
             return;
         }
 
         proxy_debug("internal_route_status path=" + path + " status=" + std::to_string(upstream->status));
 
         auto response = make_beast_response(*upstream, request.version());
-        write_response_and_close(socket, response);
+        reply(response);
     }
 
     void handle_websocket_upgrade(tcp::socket socket,
@@ -1158,22 +1178,22 @@ private:
         std::jthread thread;
     };
 
-    // Lists a connection's socket in reading_sockets_ while the connection reads its request. The caller keeps the
+    // Lists a connection's socket in http_sockets_ during a request read or response write. The caller keeps the
     // socket open for the object's lifetime. stop() then never shuts down a descriptor that another open has reused.
-    class ReadingRequest {
+    class PendingHttp {
     public:
-        ReadingRequest(Impl& impl, tcp::socket& socket) : impl_(impl), handle_(socket.native_handle()) {
-            std::lock_guard lock(impl_.reading_mutex_);
-            impl_.reading_sockets_.insert(handle_);
+        PendingHttp(Impl& impl, tcp::socket& socket) : impl_(impl), handle_(socket.native_handle()) {
+            std::lock_guard lock(impl_.http_mutex_);
+            impl_.http_sockets_.insert(handle_);
         }
 
-        ~ReadingRequest() {
-            std::lock_guard lock(impl_.reading_mutex_);
-            impl_.reading_sockets_.erase(handle_);
+        ~PendingHttp() {
+            std::lock_guard lock(impl_.http_mutex_);
+            impl_.http_sockets_.erase(handle_);
         }
 
-        ReadingRequest(const ReadingRequest&) = delete;
-        ReadingRequest& operator=(const ReadingRequest&) = delete;
+        PendingHttp(const PendingHttp&) = delete;
+        PendingHttp& operator=(const PendingHttp&) = delete;
 
     private:
         Impl& impl_;
@@ -1188,8 +1208,8 @@ private:
     std::jthread websocket_io_thread_;
     std::mutex connection_mutex_;
     std::list<ConnectionThread> connection_threads_;
-    std::mutex reading_mutex_;
-    std::set<tcp::socket::native_handle_type> reading_sockets_;
+    std::mutex http_mutex_;
+    std::set<tcp::socket::native_handle_type> http_sockets_;
     std::mutex bridge_mutex_;
     std::set<std::shared_ptr<WebSocketBridge>> active_bridges_;
     std::mutex cleanup_mutex_;
@@ -1213,12 +1233,12 @@ int gr4cp::api::HttpServer::bind_to_any_port(const std::string& host) {
     return impl_->bind_to_any_port(host);
 }
 
-bool gr4cp::api::HttpServer::listen_after_bind() {
-    return impl_->listen_after_bind();
+bool gr4cp::api::HttpServer::listen_after_bind(std::stop_token shutdown) {
+    return impl_->listen_after_bind(shutdown);
 }
 
-bool gr4cp::api::HttpServer::listen(const std::string& host, const int port) {
-    return impl_->listen(host, port);
+bool gr4cp::api::HttpServer::listen(const std::string& host, const int port, std::stop_token shutdown) {
+    return impl_->listen(host, port, shutdown);
 }
 
 std::size_t gr4cp::api::HttpServer::connection_worker_count() const {

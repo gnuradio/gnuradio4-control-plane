@@ -538,29 +538,38 @@ Gr4RuntimeManager::Gr4RuntimeManager(std::shared_ptr<gr::PluginLoader> loader) :
 }
 
 Gr4RuntimeManager::~Gr4RuntimeManager() {
-    std::vector<std::shared_ptr<SessionRuntimeResources>> resources;
+    std::ignore = shutdown();
+}
+
+bool Gr4RuntimeManager::shutdown() {
+    decltype(resources_) resources;
     {
         std::lock_guard lock(resources_mutex_);
-        resources.reserve(resources_.size());
-        for (const auto& [_, resource] : resources_) {
-            resources.push_back(resource);
-        }
-        resources_.clear();
+        resources.swap(resources_);
     }
 
-    for (const auto& resource : resources) {
+    bool success = true;
+    for (const auto& [id, resource] : resources) {
         if (!resource) {
             continue;
         }
         try {
             domain::Session session;
-            session.id = resource->session_id;
+            session.id = id;
             std::unique_lock resource_lock(resource->mutex);
-            std::ignore = stop_locked(session, *resource, resource_lock);
+            if (const auto error = stop_locked(session, *resource, resource_lock)) {
+                std::cerr << "gr4cp_server: session " << id << " ended with error: " << *error << '\n';
+                success = false;
+            }
+        } catch (const std::exception& error) {
+            std::cerr << "gr4cp_server: stopping session " << id << " failed: " << error.what() << '\n';
+            success = false;
         } catch (...) {
+            std::cerr << "gr4cp_server: stopping session " << id << " failed\n";
+            success = false;
         }
-
     }
+    return success;
 }
 
 void Gr4RuntimeManager::prepare(const domain::Session& session) {
@@ -834,6 +843,8 @@ RunObservation Gr4RuntimeManager::observe(const domain::Session& session) {
         });
     resources.lifecycle_phase = LifecyclePhase::Idle;
     resources.teardown_complete = true;
+    // A session read can retire the graph before shutdown collects the run result.
+    resources.teardown_error = observation.run_error;
     return observation;
 }
 
@@ -996,8 +1007,7 @@ std::optional<std::string> Gr4RuntimeManager::stop_locked(const domain::Session&
         release_stream_bindings_locked(resources);
         resources.lifecycle_phase = LifecyclePhase::Idle;
         resources.teardown_complete = true;
-        resources.teardown_error.reset();
-        return std::nullopt;
+        return resources.teardown_error;
     }
 
     if (resources.lifecycle_phase == LifecyclePhase::Stopping) {
@@ -1024,14 +1034,15 @@ std::optional<std::string> Gr4RuntimeManager::stop_locked(const domain::Session&
     release_stream_bindings_locked(resources);
     resources.execution.reset();
     resources.teardown_complete = true;
-    if (!result.has_value() && !ended_by_itself) {
-        resources.lifecycle_phase = LifecyclePhase::Failed;
+    if (!result.has_value()) {
         resources.teardown_error = result.error().message;
+    }
+    if (resources.teardown_error && !ended_by_itself) {
+        resources.lifecycle_phase = LifecyclePhase::Failed;
         throw runtime_error(session, "execution", *resources.teardown_error);
     }
     resources.lifecycle_phase = LifecyclePhase::Idle;
-    resources.teardown_error.reset();
-    return result.has_value() ? std::nullopt : std::optional<std::string>(result.error().message);
+    return resources.teardown_error;
 }
 
 }  // namespace gr4cp::runtime

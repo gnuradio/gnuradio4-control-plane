@@ -42,6 +42,9 @@ public:
     explicit Gr4RuntimeManager(std::shared_ptr<gr::PluginLoader> loader);
     ~Gr4RuntimeManager() override;
 
+    // After request workers have joined, stop all remaining runs. Reports failures even for runs already retired by a read.
+    [[nodiscard]] bool shutdown();
+
     void prepare(const domain::Session& session) override;
     void start(const domain::Session& session) override;
     std::optional<std::string> stop(const domain::Session& session) override;

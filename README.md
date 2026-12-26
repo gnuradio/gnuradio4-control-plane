@@ -110,6 +110,24 @@ GR4CP_PORT=0 GR4CP_PORT_FILE=/tmp/gr4cp.port ./build/gr4cp_server
 
 `GR4CP_PORT_FILE` is only used when `GR4CP_PORT=0`, and `GR4CP_HOST` only with any other port.
 
+On POSIX systems SIGTERM and SIGINT request an orderly shutdown. The listener
+stops admitting connections, closes streams and interrupts incomplete requests
+and blocked writes. HTTP handlers already running can finish and send replies
+that fit in the socket buffer. The server joins the HTTP workers, then stops
+the remaining runs before releasing their plugins. Clients that need final
+block values must stop and inspect their sessions before terminating the server.
+
+A successful shutdown exits with code 0. A failed stop or a session whose
+last run failed produces an error message and exit code 1, even if a client
+already read the failure. Starting a new run or deleting the session clears
+the previous run's result.
+
+Repeated signals leave the original 15-second grace period in force. If
+teardown stalls, the server writes a timeout message to standard error and
+exits with code 124. Cleanup may be incomplete. Docker's default Linux stop
+timeout is 10 seconds. Use [`docker stop --timeout 20 CONTAINER`](https://docs.docker.com/reference/cli/docker/container/stop/)
+to give the server time to finish before Docker sends SIGKILL.
+
 `./build/gr4cp_server --help` prints the environment variables the server reads
 and its plugin directories in search order, and exits without starting. The
 server takes no other argument.

@@ -10,6 +10,9 @@
 #include "gr4cp/runtime/plugin_loader.hpp"
 #include "gr4cp/storage/in_memory_session_repository.hpp"
 
+#include <atomic>
+#include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
@@ -20,10 +23,51 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <tuple>
+
+#if !defined(_WIN32)
+#include <poll.h>
+#include <unistd.h>
+#endif
 
 #include <httplib.h>
 
 namespace {
+
+#if defined(GR4CP_HAVE_GNURADIO4) && !defined(_WIN32)
+// An arbitrary worker can receive the signal. Only lock-free atomic operations belong here.
+std::atomic_flag terminating = ATOMIC_FLAG_INIT;
+
+void request_shutdown(int) noexcept {
+    terminating.test_and_set(std::memory_order_relaxed);
+}
+
+void monitor_shutdown(std::stop_token done, std::stop_source listener) {
+    using namespace std::chrono_literals;
+    while (!terminating.test(std::memory_order_relaxed)) {
+        if (done.stop_requested()) {
+            return;
+        }
+        std::this_thread::sleep_for(20ms);
+    }
+    const auto deadline = std::chrono::steady_clock::now() + 15s;
+    listener.request_stop();
+    // Never detach a stuck worker and unload its code. Bound the entire teardown, including destructors.
+    while (!done.stop_requested()) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            // Avoid stdio locks held by a stalled worker or waiting for a full log pipe.
+            constexpr char message[] = "gr4cp_server: shutdown timed out after 15 seconds, exiting with code 124\n";
+            pollfd log{STDERR_FILENO, POLLOUT, 0};
+            if (::poll(&log, 1, 0) > 0 && (log.revents & POLLOUT)) {
+                std::ignore = ::write(STDERR_FILENO, message, sizeof(message) - 1);
+            }
+            std::_Exit(124);
+        }
+        std::this_thread::sleep_for(20ms);
+    }
+}
+#endif
 
 void configure_managed_stdio() {
     const char* stream_stdio = std::getenv("GR4CP_STREAM_STDIO");
@@ -124,6 +168,18 @@ int main(int argc, char** argv) {
                      "and a working gnuradio4 installation.\n";
         return 1;
 #else
+        std::stop_source shutdown;
+#if !defined(_WIN32)
+        struct sigaction action{};
+        action.sa_handler = request_shutdown;
+        action.sa_flags = SA_RESTART;
+        sigemptyset(&action.sa_mask);
+        if (sigaction(SIGTERM, &action, nullptr) != 0 || sigaction(SIGINT, &action, nullptr) != 0) {
+            throw std::runtime_error("unable to install shutdown handlers");
+        }
+        // Construct first so the monitor outlives the listener, runtime and plugins.
+        std::jthread monitor(monitor_shutdown, shutdown);
+#endif
         std::shared_ptr<gr::PluginLoader> loader;
         try {
             loader = gr4cp::runtime::load_plugins();
@@ -182,13 +238,14 @@ int main(int argc, char** argv) {
         const std::string listen_host = host_named ? host_env : "127.0.0.1";
         std::cout << "Listening on " << listen_host << ':' << listen_port << '\n';
         const bool listened =
-            requested_port == 0 ? server.listen_after_bind() : server.listen(listen_host, listen_port);
+            requested_port == 0 ? server.listen_after_bind(shutdown.get_token())
+                                : server.listen(listen_host, listen_port, shutdown.get_token());
         if (!listened) {
             std::cerr << "gr4cp_server: HTTP server stopped because listen failed on " << listen_host << ':'
                       << listen_port << (host_named ? "; GR4CP_HOST takes an IP address or localhost" : "") << '\n';
             return 1;
         }
-        return 0;
+        return runtime_manager.shutdown() ? 0 : 1;
 #endif
     } catch (const std::exception& error) {
         std::cerr << "gr4cp_server: fatal unhandled exception: " << error.what() << '\n';

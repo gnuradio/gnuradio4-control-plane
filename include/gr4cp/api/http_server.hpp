@@ -7,6 +7,7 @@
 #include "gr4cp/app/session_stream_service.hpp"
 
 #include <memory>
+#include <stop_token>
 #include <string>
 
 namespace httplib {
@@ -32,8 +33,8 @@ public:
     ~HttpServer();
 
     int bind_to_any_port(const std::string& host);
-    bool listen_after_bind();
-    bool listen(const std::string& host, int port);
+    bool listen_after_bind(std::stop_token shutdown = {});
+    bool listen(const std::string& host, int port, std::stop_token shutdown = {});
     void stop();
 
 private:
