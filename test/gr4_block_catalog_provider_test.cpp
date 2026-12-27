@@ -56,6 +56,10 @@ TEST(Gr4BlockCatalogProviderTest, StaticDiscoveryAndFailedInstanceEnrichment) {
         const auto block = std::find_if(catalog.begin(), catalog.end(), [&](const auto& value) { return value.id == id; });
         ASSERT_NE(block, catalog.end());
         EXPECT_EQ(block->summary, "documented without construction");
+        EXPECT_TRUE(block->inputs.empty());
+        ASSERT_EQ(block->outputs.size(), 1U);
+        EXPECT_EQ(block->outputs.front().name, "out");
+        EXPECT_EQ(block->outputs.front().type, "float32");
         const auto gain = std::find_if(block->parameters.begin(), block->parameters.end(), [](const auto& value) { return value.name == "gain"; });
         ASSERT_NE(gain, block->parameters.end());
         EXPECT_EQ(gain->summary, "documented gain");
@@ -164,6 +168,9 @@ TEST(Gr4BlockCatalogProviderTest, BlockDetailsIncludeBuiltinParametersAndExtende
     });
     ASSERT_NE(block_it, blocks.end());
     EXPECT_FALSE(block_it->summary.empty());
+    ASSERT_EQ(block_it->outputs.size(), 1U);
+    EXPECT_EQ(block_it->outputs.front().type, "float32");
+    EXPECT_FALSE(block_it->outputs.front().current_port_count);
 
     const auto parameter_by_name = [&](std::string_view name) -> const gr4cp::domain::BlockParameterDescriptor* {
         const auto it = std::find_if(block_it->parameters.begin(), block_it->parameters.end(), [&](const auto& parameter) {
@@ -215,8 +222,48 @@ TEST(Gr4BlockCatalogProviderTest, BlockDetailsIncludeBuiltinParametersAndExtende
     EXPECT_FALSE(signal_type->enum_type->empty());
 }
 
+struct SchemaFixture : gr::Block<SchemaFixture> {
+    std::array<gr::PortIn<float>, 0> zero;
+    std::array<gr::PortIn<float>, 1> one;
+    std::array<gr::PortIn<float>, 3> three;
+    std::vector<gr::PortOut<std::uint32_t, gr::Async>> empty;
+    GR_MAKE_REFLECTABLE(SchemaFixture, zero, one, three, empty);
+
+    gr::work::Status processBulk(auto&&...) { return gr::work::Status::OK; }
+};
+
+TEST(Gr4BlockCatalogProviderTest, DeclaredCollectionsKeepOrderExtentAndElementTypeWithoutObservation) {
+    gr::BlockRegistry blocks;
+    gr::SchedulerRegistry schedulers;
+    ASSERT_TRUE(blocks.insert<SchemaFixture>("=test::Declared"));
+    auto loader = std::make_shared<gr::PluginLoader>(blocks, schedulers, std::span<const std::string>{});
+    const auto block = gr4cp::catalog::Gr4BlockCatalogProvider(loader).list().at(0);
+    ASSERT_EQ(block.inputs.size(), 3U);
+    EXPECT_EQ(block.inputs[0].name, "zero");
+    EXPECT_EQ(block.inputs[0].fixed_extent, 0);
+    EXPECT_EQ(block.inputs[1].name, "one");
+    EXPECT_EQ(block.inputs[1].fixed_extent, 1);
+    EXPECT_EQ(block.inputs[2].name, "three");
+    EXPECT_EQ(block.inputs[2].fixed_extent, 3);
+    ASSERT_EQ(block.outputs.size(), 1U);
+    EXPECT_EQ(block.outputs.front().type, "uint32");
+    EXPECT_FALSE(block.outputs.front().fixed_extent);
+    EXPECT_FALSE(block.outputs.front().current_port_count);
+}
+
 TEST(Gr4BlockCatalogProviderTest, DynamicPortCollectionsExposeCollectionMetadata) {
     gr4cp::catalog::Gr4BlockCatalogProvider provider(gr4cp::test::plugin_loader());
+
+    const auto declared = provider.list();
+    const auto add = std::ranges::find(declared, "gr::blocks::math::Add<float32>", &gr4cp::domain::BlockDescriptor::id);
+    ASSERT_NE(add, declared.end());
+    ASSERT_EQ(add->inputs.size(), 1U);
+    EXPECT_EQ(add->inputs.front().name, "in");
+    EXPECT_EQ(add->inputs.front().type, "float32");
+    EXPECT_EQ(add->inputs.front().size_parameter, "n_inputs");
+    EXPECT_FALSE(add->inputs.front().current_port_count);
+    ASSERT_EQ(add->outputs.size(), 1U);
+    EXPECT_EQ(add->outputs.front().name, "out");
 
     std::vector<gr4cp::domain::BlockDescriptor> blocks;
     try {

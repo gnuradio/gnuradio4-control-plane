@@ -29,7 +29,7 @@ public:
         gr4cp::domain::BlockDescriptor block;
         block.id = "selector";
         block.inputs.push_back(port);
-        block.outputs.emplace_back("outputs", "uint32");
+        block.outputs.emplace_back("outputs", "uint32").fixed_extent = 0;
         block.parameters.emplace_back("width", "int", false, 0, "Inputs");
         auto& device = block.parameters.emplace_back("device", "string", false, nullptr, "Device");
         device.runtime_default = true;
@@ -115,6 +115,8 @@ TEST_F(WasmApiTest, PortAndParameterDeclarationsMatchHttpForListAndDetail) {
         EXPECT_TRUE(device.at("default").is_null());
         EXPECT_FALSE(width.contains("runtime_mutability"));
         const auto& input = block.at("inputs").at(0);
+        EXPECT_FALSE(input.contains("fixed_extent"));
+        EXPECT_EQ(block.at("outputs").at(0).at("fixed_extent"), 0);
         EXPECT_EQ(input.at("size_parameter"), "width");
         EXPECT_EQ(input.at("current_port_count"), 0);
         EXPECT_EQ(input.at("max_port_count"), 32);

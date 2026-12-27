@@ -519,9 +519,51 @@ gr::RegisteredTypeDescription registered_type(gr::PluginLoader& loader, const st
     return std::move(*type);
 }
 
+template<typename T>
+const T* schema_field(const gr::property_map& map, std::string_view key) {
+    const auto it = map.find(key);
+    return it == map.end() ? nullptr : it->second.get_if<T>();
+}
+
+// Only the producer knows the element type of an empty collection. Never
+// construct the block or infer a type from the spelling of its registry key.
+std::vector<domain::BlockPortDescriptor> declared_ports(const gr::property_map& schema, std::string_view direction) {
+    const auto* entries = schema_field<gr::property_map>(schema, direction);
+    if (!entries) throw CatalogLoadError("missing port schema direction: " + std::string(direction));
+
+    std::vector<domain::BlockPortDescriptor> ports(entries->size());
+    for (const auto& [name, value] : *entries) {
+        const auto* entry = value.get_if<gr::property_map>();
+        const auto* index = entry ? schema_field<std::uint64_t>(*entry, "index") : nullptr;
+        if (!index || *index >= ports.size() || !ports[*index].type.empty()) {
+            throw CatalogLoadError("invalid port schema index for " + std::string(name));
+        }
+        auto& port = ports[*index];
+        port.name = name;
+        port.type = parameter_meta_string(*entry, "", "type").value_or("");
+        const auto shape = parameter_meta_string(*entry, "", "collection_kind");
+        if (port.type.empty() || (shape != "single" && shape != "fixed" && shape != "dynamic")) {
+            throw CatalogLoadError("invalid port schema for " + port.name);
+        }
+        if (shape == "single") {
+            port.min_port_count = port.max_port_count = 1;
+        } else if (shape == "fixed") {
+            const auto* extent = schema_field<std::uint64_t>(*entry, "fixed_extent");
+            if (!extent || !std::in_range<int>(*extent)) {
+                throw CatalogLoadError("invalid fixed extent for " + port.name);
+            }
+            port.fixed_extent = static_cast<int>(*extent);
+            port.min_port_count = port.max_port_count = port.fixed_extent;
+        } else {
+            port.cardinality_kind = domain::BlockPortCardinalityKind::Dynamic;
+        }
+    }
+    return ports;
+}
+
 domain::BlockDescriptor describe_registered_block(const gr::RegisteredTypeDescription& type, const std::string& id) {
     const auto& declarations = *type.declarations;
-    return {
+    domain::BlockDescriptor descriptor{
         .id = id,
         .canonical_type = type.canonicalName,
         .name = derive_name_from_id(id),
@@ -531,6 +573,28 @@ domain::BlockDescriptor describe_registered_block(const gr::RegisteredTypeDescri
         .outputs = {},
         .parameters = to_parameters(declarations),
     };
+    const auto* schema = schema_field<gr::property_map>(declarations, "gr:port_schema");
+    if (!schema) return descriptor;  // Graphs and ambiguous overrides have no declared port list.
+    const auto* version = schema_field<std::uint32_t>(*schema, "version");
+    if (!version || *version != 1) throw CatalogLoadError("unsupported port schema for " + id);
+    descriptor.inputs = declared_ports(*schema, "inputs");
+    descriptor.outputs = declared_ports(*schema, "outputs");
+    constexpr std::string_view suffix = "::port_count_for";
+    for (const auto& [key, value] : declarations) {
+        if (!std::string_view(key).ends_with(suffix)) continue;
+        const auto single = value_as_string(value);
+        const auto targets = single ? std::vector<std::string>{*single} : value_as_string_list(value);
+        if (!targets) continue;
+        for (auto* direction : {&descriptor.inputs, &descriptor.outputs}) {
+            for (auto& port : *direction) {
+                if (port.cardinality_kind == domain::BlockPortCardinalityKind::Dynamic &&
+                    std::ranges::contains(*targets, port.name)) {
+                    port.size_parameter = std::string(key.data(), key.size() - suffix.size());
+                }
+            }
+        }
+    }
+    return descriptor;
 }
 
 // Deliberate default-instance enrichment; no lifecycle initialization or start.
@@ -569,6 +633,7 @@ domain::BlockPortDescriptor parse_port_descriptor(const nlohmann::json& value) {
             field = it->get<T>();
         }
     };
+    read("fixed_extent", port.fixed_extent);
     read("current_port_count", port.current_port_count);
     read("min_port_count", port.min_port_count);
     read("max_port_count", port.max_port_count);

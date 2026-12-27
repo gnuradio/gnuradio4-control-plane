@@ -18,6 +18,7 @@ inline nlohmann::json block_port_to_json(const domain::BlockPortDescriptor& port
             body[key] = *field;
         }
     };
+    put("fixed_extent", port.fixed_extent);
     put("current_port_count", port.current_port_count);
     put("min_port_count", port.min_port_count);
     put("max_port_count", port.max_port_count);

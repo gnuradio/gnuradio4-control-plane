@@ -23,6 +23,7 @@ struct BlockPortDescriptor {
     std::string name;
     std::string type;
     BlockPortCardinalityKind cardinality_kind{BlockPortCardinalityKind::Fixed};
+    std::optional<int> fixed_extent;  // Fixed collections, including lengths zero and one.
     std::optional<int> current_port_count;
     std::optional<int> min_port_count;
     std::optional<int> max_port_count;

@@ -27,7 +27,8 @@ The service is not a multi-tenant platform, graph editor, diagnostics system, pl
 
 - CMake 3.25 or newer
 - C++23 compiler
-- GNU Radio 4 installation with CMake package files
+- [GNU Radio 4 Core #291](https://github.com/gnuradio/gnuradio4-core/pull/291) with registered type declarations and the port schema from [Core #285](https://github.com/gnuradio/gnuradio4-core/pull/285)
+- [Blocks #255](https://github.com/gnuradio/gnuradio4-blocks/pull/255) and plugins rebuilt with the same Core SDK
 - Boost headers (Asio, Beast)
 - nlohmann-json
 - cpp-httplib
@@ -315,6 +316,14 @@ catalog process. A null default means unavailable. When `runtime_default` is tru
 the effective value depends on runtime information. The default stays null even
 if observation sees a placeholder such as zero or an empty string.
 
+Port lists follow declaration order. A fixed array has a `fixed_extent` and uses
+indexed endpoints such as `in#0`. A dynamic collection can name its
+`size_parameter`. Only an observation supplies `current_port_count`.
+
+Framework defaults describe values before the block constructor and settings
+hooks run. For example, PackBits declares an input chunk size of 1 and computes
+8 for its default packing width. Read the session settings for effective values.
+
 Only the explicit C++ operation
 `observeDefaultInstance(id)` constructs one block to inspect held settings and actual ports.
 It can fail independently of listing. Linux and macOS use a forked worker with a ten-second
@@ -324,7 +333,10 @@ The catalog no longer emits `render_port_count`, `handle_name_template`, `ui_hin
 or `visible`. Categories follow the registered namespace. Clients own grouping and
 display. The session reserves block names for routing.
 
-Use Core with plugin ABI 18 and rebuild the host and every plugin together.
+Use plugin ABI 19 for the host and every plugin. The CI jobs use the
+`main` Blocks SDK images and require those images to include the Core and Blocks
+changes above. Earlier ABI 19 builds without `gr:port_schema` cannot supply ports.
+Rebuild the block libraries as well as the server after updating Core.
 
 ## CLI
 
