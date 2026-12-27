@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <exception>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <ostream>
@@ -27,7 +28,7 @@
 #include <tuple>
 
 #if !defined(_WIN32)
-#include <poll.h>
+#include <pthread.h>
 #include <unistd.h>
 #endif
 
@@ -43,7 +44,30 @@ void request_shutdown(int) noexcept {
     terminating.test_and_set(std::memory_order_relaxed);
 }
 
-void monitor_shutdown(std::stop_token done, std::stop_source listener) {
+// Only this thread can block on stderr. Start it before loading plugins so
+// timeout handling needs neither thread creation nor a change to shared fd flags.
+void report_timeout(std::stop_token done, std::atomic_flag& wake) {
+    std::stop_callback cancel(done, [&] {
+        wake.test_and_set();
+        wake.notify_one();
+    });
+    wake.wait(false);
+    if (done.stop_requested()) {
+        return;
+    }
+
+    // A closed log pipe must not replace the timeout status with SIGPIPE.
+    sigset_t blocked;
+    sigemptyset(&blocked);
+    sigaddset(&blocked, SIGPIPE);
+    if (pthread_sigmask(SIG_BLOCK, &blocked, nullptr) == 0) {
+        constexpr char message[] = "gr4cp_server: shutdown timed out after 15 seconds, exiting with code 124\n";
+        std::ignore = ::write(STDERR_FILENO, message, sizeof(message) - 1);
+    }
+    std::_Exit(124);
+}
+
+void monitor_shutdown(std::stop_token done, std::stop_source listener, std::atomic_flag& report) {
     using namespace std::chrono_literals;
     while (!terminating.test(std::memory_order_relaxed)) {
         if (done.stop_requested()) {
@@ -56,12 +80,10 @@ void monitor_shutdown(std::stop_token done, std::stop_source listener) {
     // Never detach a stuck worker and unload its code. Bound the entire teardown, including destructors.
     while (!done.stop_requested()) {
         if (std::chrono::steady_clock::now() >= deadline) {
-            // Avoid stdio locks held by a stalled worker or waiting for a full log pipe.
-            constexpr char message[] = "gr4cp_server: shutdown timed out after 15 seconds, exiting with code 124\n";
-            pollfd log{STDERR_FILENO, POLLOUT, 0};
-            if (::poll(&log, 1, 0) > 0 && (log.revents & POLLOUT)) {
-                std::ignore = ::write(STDERR_FILENO, message, sizeof(message) - 1);
-            }
+            // Let the reporter exit immediately on success. Never join a blocked write.
+            report.test_and_set();
+            report.notify_one();
+            std::this_thread::sleep_until(deadline + 250ms);
             std::_Exit(124);
         }
         std::this_thread::sleep_for(20ms);
@@ -178,7 +200,9 @@ int main(int argc, char** argv) {
             throw std::runtime_error("unable to install shutdown handlers");
         }
         // Construct first so the monitor outlives the listener, runtime and plugins.
-        std::jthread monitor(monitor_shutdown, shutdown);
+        std::atomic_flag report = ATOMIC_FLAG_INIT;
+        std::jthread reporter(report_timeout, std::ref(report));
+        std::jthread monitor(monitor_shutdown, shutdown, std::ref(report));
 #endif
         std::shared_ptr<gr::PluginLoader> loader;
         try {

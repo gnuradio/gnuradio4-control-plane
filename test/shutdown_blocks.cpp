@@ -6,6 +6,27 @@
 #include <fstream>
 #include <thread>
 
+#if defined(__linux__)
+#include <dlfcn.h>
+#include <semaphore>
+#include <string_view>
+#include <unistd.h>
+
+// Only the contention test preloads this module. Let the stalled worker take
+// the available pipe space just before the real diagnostic write.
+static std::binary_semaphore writing_timeout{0};
+static std::binary_semaphore pipe_full{0};
+
+extern "C" ssize_t write(int fd, const void* data, size_t size) {
+    static auto real_write = reinterpret_cast<decltype(&::write)>(::dlsym(RTLD_NEXT, "write"));
+    if (fd == STDERR_FILENO && std::string_view(static_cast<const char*>(data), size).starts_with("gr4cp_server: shutdown timed out")) {
+        writing_timeout.release();
+        pipe_full.acquire();
+    }
+    return real_write(fd, data, size);
+}
+#endif
+
 namespace {
 struct Source : gr::Block<Source> {
     using Block::Block;
@@ -44,6 +65,14 @@ struct Sink : gr::Block<Sink> {
                 std::ofstream(path + ".stopping") << count;
                 // Model a worker that cannot complete within the grace period.
                 if (std::ifstream(path + ".stall")) {
+#if defined(__linux__)
+                    if (std::ifstream(path + ".compete")) {
+                        const std::string page(::sysconf(_SC_PAGESIZE), 'x');
+                        writing_timeout.acquire();
+                        std::ignore = ::write(STDERR_FILENO, page.data(), page.size());
+                        pipe_full.release();
+                    }
+#endif
                     std::this_thread::sleep_for(std::chrono::minutes(1));
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(300));

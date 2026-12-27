@@ -123,8 +123,9 @@ already read the failure. Starting a new run or deleting the session clears
 the previous run's result.
 
 Repeated signals leave the original 15-second grace period in force. If
-teardown stalls, the server writes a timeout message to standard error and
-exits with code 124. Cleanup may be incomplete. Docker's default Linux stop
+teardown stalls, the server exits with code 124. The timeout message on
+standard error is best effort. A blocked log writer can delay exit by at most
+250 ms beyond the deadline. Cleanup may be incomplete. Docker's default Linux stop
 timeout is 10 seconds. Use [`docker stop --timeout 20 CONTAINER`](https://docs.docker.com/reference/cli/docker/container/stop/)
 to give the server time to finish before Docker sends SIGKILL.
 
