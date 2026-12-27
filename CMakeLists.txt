@@ -49,8 +49,8 @@ endif()
 set(GR4CP_HAVE_GNURADIO4 FALSE)
 if(GR4CP_ENABLE_GR4_CATALOG)
     find_package(gnuradio4 CONFIG REQUIRED)
-    if(NOT DEFINED GR_PLUGIN_API_VERSION OR GR_PLUGIN_API_VERSION LESS 19)
-        message(FATAL_ERROR "Block discovery requires gnuradio4-core#291 (plugin ABI 19, typeDeclarations). "
+    if(NOT DEFINED GR_PLUGIN_API_VERSION OR GR_PLUGIN_API_VERSION LESS 20)
+        message(FATAL_ERROR "Block discovery requires gnuradio4-core#291 (plugin ABI 20 or newer, describeBlock). "
                             "Rebuild Core, Blocks and plugins together before building the control plane.")
     endif()
     set(GR4CP_HAVE_GNURADIO4 TRUE)

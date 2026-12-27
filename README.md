@@ -318,7 +318,10 @@ if observation sees a placeholder such as zero or an empty string.
 
 Port lists follow declaration order. A fixed array has a `fixed_extent` and uses
 indexed endpoints such as `in#0`. A dynamic collection can name its
-`size_parameter`. Only an observation supplies `current_port_count`.
+`size_parameter`. Only an observation supplies `current_port_count`. Observing a block
+adds counts by name and direction, retaining declared types, order and extents
+even when a collection has no members. Ports without a declaration schema
+use the observed instance instead.
 
 Framework defaults describe values before the block constructor and settings
 hooks run. For example, PackBits declares an input chunk size of 1 and computes
@@ -333,10 +336,10 @@ The catalog no longer emits `render_port_count`, `handle_name_template`, `ui_hin
 or `visible`. Categories follow the registered namespace. Clients own grouping and
 display. The session reserves block names for routing.
 
-Use plugin ABI 19 for the host and every plugin. The CI jobs use the
-`main` Blocks SDK images and require those images to include the Core and Blocks
-changes above. Earlier ABI 19 builds without `gr:port_schema` cannot supply ports.
-Rebuild the block libraries as well as the server after updating Core.
+Use plugin ABI 20 for the host and every plugin. Core #291 adds `describeBlock`
+and the port schema. ABI 19 lacks this interface. Pin the native and WebAssembly
+Blocks SDKs to builds of the same Core revision and rebuild the server and all
+plugins in clean prefixes before switching SDKs.
 
 ## CLI
 

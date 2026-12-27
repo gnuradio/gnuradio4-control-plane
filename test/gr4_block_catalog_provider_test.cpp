@@ -31,7 +31,10 @@ struct DiscoveryFixture : gr::Block<DiscoveryFixture<Fails>> {
     struct Settings {
         gr::Annotated<float, gr::Doc<"documented gain">> gain = 2.5f;
         gr::Annotated<std::string, gr::RuntimeDefault> serial{};
-        GR_MAKE_REFLECTABLE(Settings, gain, serial);
+        bool enabled = false;
+        int count = 0;
+        std::string label{};
+        GR_MAKE_REFLECTABLE(Settings, gain, serial, enabled, count, label);
     } settings;
     GR_MAKE_REFLECTABLE(DiscoveryFixture, out, settings);
     float processOne() const noexcept { return settings.gain; }
@@ -70,6 +73,15 @@ TEST(Gr4BlockCatalogProviderTest, StaticDiscoveryAndFailedInstanceEnrichment) {
         ASSERT_NE(serial, block->parameters.end());
         EXPECT_TRUE(serial->runtime_default);
         EXPECT_TRUE(serial->default_value.is_null());
+        const auto verify_default = [&](std::string_view name, const gr4cp::domain::BlockParameterDefault& expected_default) {
+            const auto setting = std::ranges::find(block->parameters, name, &gr4cp::domain::BlockParameterDescriptor::name);
+            ASSERT_NE(setting, block->parameters.end());
+            EXPECT_FALSE(setting->runtime_default);
+            EXPECT_EQ(setting->default_value, expected_default);
+        };
+        verify_default("enabled", false);
+        verify_default("count", 0);
+        verify_default("label", "");
     };
     verify(declared, "test::Unavailable", 2.5);
     const auto ordinary = provider.list();
@@ -237,7 +249,8 @@ TEST(Gr4BlockCatalogProviderTest, DeclaredCollectionsKeepOrderExtentAndElementTy
     gr::SchedulerRegistry schedulers;
     ASSERT_TRUE(blocks.insert<SchemaFixture>("=test::Declared"));
     auto loader = std::make_shared<gr::PluginLoader>(blocks, schedulers, std::span<const std::string>{});
-    const auto block = gr4cp::catalog::Gr4BlockCatalogProvider(loader).list().at(0);
+    gr4cp::catalog::Gr4BlockCatalogProvider provider(loader);
+    const auto block = provider.list().at(0);
     ASSERT_EQ(block.inputs.size(), 3U);
     EXPECT_EQ(block.inputs[0].name, "zero");
     EXPECT_EQ(block.inputs[0].fixed_extent, 0);
@@ -249,6 +262,23 @@ TEST(Gr4BlockCatalogProviderTest, DeclaredCollectionsKeepOrderExtentAndElementTy
     EXPECT_EQ(block.outputs.front().type, "uint32");
     EXPECT_FALSE(block.outputs.front().fixed_extent);
     EXPECT_FALSE(block.outputs.front().current_port_count);
+
+    auto observed = provider.observeDefaultInstance(block.id);
+    ASSERT_EQ(observed.inputs.size(), block.inputs.size());
+    ASSERT_EQ(observed.outputs.size(), block.outputs.size());
+    for (std::size_t i = 0; i < block.inputs.size(); ++i) {
+        auto& port = observed.inputs[i];
+        EXPECT_EQ(port.current_port_count, block.inputs[i].fixed_extent);
+        port.current_port_count.reset();
+        EXPECT_EQ(port, block.inputs[i]);
+    }
+    const auto& output = observed.outputs.front();
+    EXPECT_EQ(output.name, block.outputs.front().name);
+    EXPECT_EQ(output.type, block.outputs.front().type);
+    EXPECT_EQ(output.cardinality_kind, gr4cp::domain::BlockPortCardinalityKind::Dynamic);
+    EXPECT_FALSE(output.fixed_extent);
+    EXPECT_EQ(output.current_port_count, 0);
+    EXPECT_EQ(provider.list().at(0), block);
 }
 
 TEST(Gr4BlockCatalogProviderTest, DynamicPortCollectionsExposeCollectionMetadata) {

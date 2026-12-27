@@ -597,6 +597,32 @@ domain::BlockDescriptor describe_registered_block(const gr::RegisteredTypeDescri
     return descriptor;
 }
 
+// The declaration owns the type and shape, even when a collection has no
+// members to inspect. Match each direction independently and keep schema order.
+void observe_ports(std::vector<domain::BlockPortDescriptor>& declared,
+                   gr::BlockModel::DynamicPorts& ports,
+                   std::string_view id,
+                   const std::vector<domain::BlockParameterDescriptor>& parameters,
+                   bool is_input) {
+    if (declared.empty()) {
+        declared = to_ports(ports, id, parameters, is_input);
+        return;
+    }
+
+    for (const auto& port : ports) {
+        const auto* collection = std::get_if<gr::BlockModel::NamedPortCollection>(&port);
+        const std::string_view name = collection ? collection->name : std::string_view(std::get<gr::DynamicPort>(port).metaInfo.name);
+        const auto it = std::ranges::find(declared, name, &domain::BlockPortDescriptor::name);
+        if (it == declared.end()) continue;
+
+        it->current_port_count = collection ? static_cast<int>(collection->ports.size()) : 1;
+        if (it->size_parameter) {
+            it->min_port_count = port_count_lower_bound(*it->size_parameter);
+            it->max_port_count = port_count_upper_bound(*it->size_parameter);
+        }
+    }
+}
+
 // Deliberate default-instance enrichment; no lifecycle initialization or start.
 domain::BlockDescriptor reflect_block(gr::PluginLoader& loader, const std::string& id) {
     const auto type = registered_type(loader, id);
@@ -611,8 +637,8 @@ domain::BlockDescriptor reflect_block(gr::PluginLoader& loader, const std::strin
     const auto writable = block->writableMembers();
     descriptor.name = block_name(*block, id);
     descriptor.parameters = to_parameters(declarations, gr::settings::heldValues(block->get()), &writable);
-    descriptor.inputs = to_ports(block->dynamicInputPorts(), id, descriptor.parameters, true);
-    descriptor.outputs = to_ports(block->dynamicOutputPorts(), id, descriptor.parameters, false);
+    observe_ports(descriptor.inputs, block->dynamicInputPorts(), id, descriptor.parameters, true);
+    observe_ports(descriptor.outputs, block->dynamicOutputPorts(), id, descriptor.parameters, false);
     return descriptor;
 }
 
