@@ -26,17 +26,16 @@ def wait_for(process, predicate, timeout=10):
     raise AssertionError(f"server did not reach the expected state (exit {process.poll()})")
 
 
-class Shutdown(unittest.TestCase):
-    def setUp(self):
+class ServerTest(unittest.TestCase):
+    def launch(self, stderr, **environment):
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.batch = directory / "batch"
         port = directory / "port"
-        plugins = [sys.argv[2], os.getenv("GNURADIO4_PLUGIN_DIRECTORIES", "")]
-        self.stderr = self.enterContext(tempfile.TemporaryFile())
+        plugins = [str(Path(sys.argv[2]).parent), os.getenv("GNURADIO4_PLUGIN_DIRECTORIES", "")]
         self.server = subprocess.Popen(
-            [sys.argv[1]], stderr=self.stderr,
+            [sys.argv[1]], stderr=stderr,
             env=dict(os.environ, GR4CP_PORT="0", GR4CP_PORT_FILE=str(port),
-                     GNURADIO4_PLUGIN_DIRECTORIES=os.pathsep.join(plugins)),
+                     GNURADIO4_PLUGIN_DIRECTORIES=os.pathsep.join(plugins), **environment),
         )
         self.addCleanup(self.reap)
         self.port = int(wait_for(self.server, lambda: port.read_text().strip(), timeout=30))
@@ -46,8 +45,6 @@ class Shutdown(unittest.TestCase):
         if self.server.poll() is None:
             self.server.kill()
         self.server.wait()
-        self.stderr.seek(0)
-        sys.stderr.buffer.write(self.stderr.read())
 
     def request(self, path, body=None):
         data = None if body is None else json.dumps(body).encode()
@@ -55,10 +52,6 @@ class Shutdown(unittest.TestCase):
                                      {"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=3) as response:
             return json.load(response)
-
-    def test_idle(self):
-        self.server.terminate()
-        self.assertEqual(self.server.wait(timeout=5), 0)
 
     def start_run(self):
         graph = f'''blocks:
@@ -78,6 +71,36 @@ connections:
         count = wait_for(self.server, lambda: self.batch.with_suffix(".started").read_text())
         self.assertGreater(int(count), 0)
         return count
+
+    def stall_run(self):
+        self.batch.with_suffix(".stall").touch()
+        self.start_run()
+        started = time.monotonic()
+        self.server.terminate()
+        wait_for(self.server, self.batch.with_suffix(".stopping").exists)
+        time.sleep(3)
+        self.server.send_signal(signal.SIGINT)
+        self.assertEqual(self.server.wait(timeout=17 - (time.monotonic() - started)), 124)
+        elapsed = time.monotonic() - started
+        print(f"{self.id()} exited 124 after {elapsed:.3f}s", flush=True)
+        self.assertGreaterEqual(elapsed, 15)
+        self.assertLess(elapsed, 17)
+        self.assertFalse(self.batch.exists())
+
+
+class Shutdown(ServerTest):
+    def setUp(self):
+        self.stderr = self.enterContext(tempfile.TemporaryFile())
+        self.launch(self.stderr)
+
+    def reap(self):
+        super().reap()
+        self.stderr.seek(0)
+        sys.stderr.buffer.write(self.stderr.read())
+
+    def test_idle(self):
+        self.server.terminate()
+        self.assertEqual(self.server.wait(timeout=5), 0)
 
     def fail_run(self):
         self.start_run()
@@ -109,16 +132,9 @@ connections:
         self.assertEqual(self.batch.read_text(), count)
 
     def test_stalled_worker(self):
-        self.batch.with_suffix(".stall").touch()
-        self.start_run()
-        started = time.monotonic()
-        self.server.terminate()
-        wait_for(self.server, self.batch.with_suffix(".stopping").exists)
-        self.assertEqual(self.server.wait(timeout=20), 124)
-        self.assertGreaterEqual(time.monotonic() - started, 14)
+        self.stall_run()
         self.stderr.seek(0)
         self.assertIn(b"shutdown timed out after 15 seconds", self.stderr.read())
-        self.assertFalse(self.batch.exists())
 
     def test_active(self):
         # Make the response larger than a typical TCP send buffer even with a tiny block catalog.
@@ -143,6 +159,25 @@ connections:
             self.assertEqual(self.server.wait(timeout=5), 0)
         self.assertEqual(self.batch.read_text(), count)
         self.assertEqual(self.batch.with_suffix(".joined").read_text(), "stopped")
+
+
+@unittest.skipUnless(sys.platform == "linux", "requires LD_PRELOAD and Linux pipe sizing")
+class LogContention(ServerTest):
+    def test_competing_writer(self):
+        import fcntl
+
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, reader)
+        self.addCleanup(os.close, writer)
+        page = os.sysconf("SC_PAGESIZE")
+        self.assertEqual(fcntl.fcntl(writer, fcntl.F_SETPIPE_SZ, page), page)
+        self.launch(writer, LD_PRELOAD=sys.argv[2])
+        self.batch.with_suffix(".compete").touch()
+        self.stall_run()
+        # Only inspect the competing writer's bytes once the server has exited.
+        self.assertTrue(os.get_blocking(writer))
+        os.set_blocking(reader, False)
+        self.assertEqual(os.read(reader, page), b"x" * page)
 
 
 if __name__ == "__main__":
