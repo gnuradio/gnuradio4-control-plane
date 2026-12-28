@@ -897,6 +897,9 @@ struct gr4cp::api::HttpServer::Impl {
         for (const auto& bridge : bridges) {
             bridge->close();
         }
+        // A bridge's idle timer keeps the websocket I/O thread running until the timer
+        // expires or the bridge is destroyed. cleanup_threads() joins that thread.
+        bridges.clear();
 
         cleanup_threads();
     }
