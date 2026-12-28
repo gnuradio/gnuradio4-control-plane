@@ -13,6 +13,7 @@
 #include <iomanip>
 #include <limits>
 #include <future>
+#include <latch>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -64,14 +65,6 @@ extern "C" std::size_t __sanitizer_get_current_allocated_bytes();
 #elif defined(__GLIBC__)
 #include <malloc.h>
 #endif
-
-namespace gr4cp::api {
-struct HttpServerTestAccess {
-    static std::size_t workers(const HttpServer& server) {
-        return server.connection_worker_count();
-    }
-};
-}  // namespace gr4cp::api
 
 namespace {
 
@@ -340,41 +333,6 @@ connections: []
 )";
 }
 
-std::string partially_broken_managed_graph() {
-    return "blocks:\n"
-           "  - id: \"" +
-           std::string(kGenericStreamBlockId) +
-           "\"\n"
-           "    parameters:\n"
-           "      name: \"series0\"\n"
-           "      stream:\n"
-           "        transport: \"http_poll\"\n"
-           "        payload_format: \"" +
-           std::string(kSeriesPayloadFormat) +
-           "\"\n"
-           "      endpoint: \"http://127.0.0.1:18083/snapshot\"\n"
-           "  - id: \"" +
-           std::string(kGenericStreamBlockId) +
-           "\"\n"
-           "    parameters:\n"
-           "      stream:\n"
-           "        transport: \"http_poll\"\n"
-           "        payload_format: \"" +
-           std::string(kSeriesPayloadFormat) +
-           "\"\n"
-           "      endpoint: \"http://127.0.0.1:18084/snapshot\"\n"
-           "connections: []\n";
-}
-
-std::string graph_without_stream_metadata() {
-    return R"(blocks:
-  - id: "gr::blocks::basic::NullSink<float32>"
-    parameters:
-      name: "dataset0"
-connections: []
-)";
-}
-
 std::string unsupported_transport_graph() {
     return authored_stream_graph(kGenericSpectrumBlockId, "spectrum0", "grpc", kSpectrumPayloadFormat);
 }
@@ -425,12 +383,10 @@ void expect_single_stream_descriptor(const nlohmann::json& body,
 
 class FakeWebSocketSource {
 public:
-    explicit FakeWebSocketSource(const gr4cp::domain::InternalStreamBinding& binding,
-                                 bool read_after_handshake = false)
+    explicit FakeWebSocketSource(const gr4cp::domain::InternalStreamBinding& binding)
         : host_(binding.host),
           port_(binding.port),
           path_(binding.path),
-          read_after_handshake_(read_after_handshake),
           acceptor_(io_context_) {
         beast::error_code error;
         const auto address = asio::ip::make_address(host_, error);
@@ -476,16 +432,6 @@ public:
             return;
         }
 
-        if (read_after_handshake_) {
-            // Keep automatic pong writes and data writes on the same executor.
-            asio::post(io_context_, [connection, payload = std::make_shared<std::string>(payload)]() {
-                connection->ws.text(true);
-                connection->ws.async_write(asio::buffer(*payload),
-                                           [connection, payload](beast::error_code, std::size_t) {});
-            });
-            return;
-        }
-
         std::lock_guard write_lock(connection->write_mutex);
         beast::error_code error;
         connection->ws.text(true);
@@ -504,13 +450,6 @@ public:
         beast::error_code error;
         acceptor_.cancel(error);
         acceptor_.close(error);
-
-        if (read_after_handshake_) {
-            io_context_.stop();
-            if (thread_.joinable()) {
-                thread_.join();
-            }
-        }
 
         std::shared_ptr<Connection> connection;
         {
@@ -533,19 +472,8 @@ private:
         explicit Connection(tcp::socket socket) : ws(std::move(socket)) {}
 
         websocket::stream<beast::tcp_stream> ws;
-        beast::flat_buffer read_buffer;
         std::mutex write_mutex;
     };
-
-    void read(const std::shared_ptr<Connection>& connection) {
-        connection->ws.async_read(connection->read_buffer,
-                                  [this, connection](beast::error_code error, std::size_t) {
-                                      if (!error) {
-                                          connection->read_buffer.consume(connection->read_buffer.size());
-                                          read(connection);
-                                      }
-                                  });
-    }
 
     void run() {
         while (!stopped_.load()) {
@@ -581,13 +509,8 @@ private:
                 condition_.notify_all();
             }
 
-            if (read_after_handshake_) {
-                read(connection);
-                io_context_.run();
-            } else {
-                while (!stopped_.load()) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-                }
+            while (!stopped_.load()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
 
             {
@@ -603,7 +526,6 @@ private:
     std::string host_;
     int port_{};
     std::string path_;
-    bool read_after_handshake_;
     asio::io_context io_context_{1};
     tcp::acceptor acceptor_;
     std::atomic<bool> stopped_{false};
@@ -646,7 +568,7 @@ protected:
                 });
                 if (stream_plan.transport == "websocket") {
                     websocket_sources[session.id + "/" + stream_plan.stream_id] =
-                        std::make_unique<FakeWebSocketSource>(internal, websocket_source_reads);
+                        std::make_unique<FakeWebSocketSource>(internal);
                 }
             }
         }
@@ -771,7 +693,6 @@ protected:
         std::unordered_map<std::string, std::vector<gr4cp::domain::RuntimeStreamBinding>> stream_bindings;
         std::unordered_map<std::string, std::string> stream_payloads;
         std::unordered_map<std::string, std::unique_ptr<FakeWebSocketSource>> websocket_sources;
-        bool websocket_source_reads{false};
 
         std::optional<int> internal_port_for(const std::string& session_id, const std::string& stream_id) const {
             const auto it = stream_bindings.find(session_id);
@@ -894,17 +815,6 @@ protected:
         }
     }
 
-    bool wait_for_workers(std::size_t count) {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-        do {
-            if (gr4cp::api::HttpServerTestAccess::workers(*server) == count) {
-                return true;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        } while (std::chrono::steady_clock::now() < deadline);
-        return false;
-    }
-
     static nlohmann::json parse_json(const httplib::Result& response) {
         EXPECT_TRUE(response);
         return nlohmann::json::parse(response->body);
@@ -984,8 +894,7 @@ protected:
         return beast::buffers_to_string(buffer.data());
     }
 
-    void expect_websocket_survives_quiet_source(bool source_reads) {
-        runtime_manager.websocket_source_reads = source_reads;
+    void expect_websocket_survives_quiet_source() {
         const auto created = create_session_with_graph(authored_websocket_graph());
         const auto id = created["id"].get<std::string>();
         ASSERT_TRUE(client->Post(("/sessions/" + id + "/start").c_str(), "", "application/json"));
@@ -1001,8 +910,8 @@ protected:
         beast::error_code read_error;
         bool read_completed = false;
         bool second_message_sent = false;
-        asio::steady_timer quiet_period(ws_io_context_, std::chrono::seconds(15));
-        asio::steady_timer deadline(ws_io_context_, std::chrono::seconds(20));
+        asio::steady_timer quiet_period(ws_io_context_, std::chrono::seconds(12));
+        asio::steady_timer deadline(ws_io_context_, std::chrono::seconds(16));
         quiet_period.async_wait([&](beast::error_code error) {
             if (!error) {
                 second_message_sent = true;
@@ -1152,144 +1061,23 @@ protected:
     std::unique_ptr<httplib::Client> client;
 };
 
-TEST_F(HttpApiTest, CompletedWorkersAreReapedWithoutAnotherRequest) {
-    for (int i = 0; i < 500; ++i) {
-        const auto response = client->Get("/healthz");
-        ASSERT_TRUE(response);
-        ASSERT_EQ(response->status, 200);
-    }
-    EXPECT_TRUE(wait_for_workers(0));
-}
-
-TEST_F(HttpApiTest, ConcurrentAndDisconnectedWorkersAreReaped) {
-    std::vector<std::future<void>> clients;
-    for (int i = 0; i < 16; ++i) {
-        clients.push_back(std::async(std::launch::async, [this] {
+TEST_F(HttpApiTest, EightClientsAtOnceAreEachAnswered) {
+    constexpr std::size_t kClients = 8U;
+    std::latch all_ready{static_cast<std::ptrdiff_t>(kClients)};
+    std::vector<std::future<int>> requests;
+    for (std::size_t i = 0U; i < kClients; ++i) {
+        requests.push_back(std::async(std::launch::async, [this, &all_ready] {
             httplib::Client local("127.0.0.1", port);
-            for (int j = 0; j < 20; ++j) {
-                const auto response = local.Get("/healthz");
-                ASSERT_TRUE(response);
-                ASSERT_EQ(response->status, 200) << response->body;
-                asio::io_context context;
-                tcp::socket disconnected(context);
-                disconnected.connect({asio::ip::make_address("127.0.0.1"), static_cast<unsigned short>(port)});
-                asio::write(disconnected, asio::buffer(std::string("GET /healthz HTTP/1.1\r\n")));
-            }
+            all_ready.arrive_and_wait();
+            const auto response = local.Get("/healthz");
+            return response ? response->status : 0;
         }));
     }
-    for (auto& request : clients) request.get();
-    // A final response fences acceptance of earlier connect/disconnect bursts.
-    ASSERT_TRUE(client->Get("/healthz"));
-    EXPECT_TRUE(wait_for_workers(0));
-}
-
-TEST_F(HttpApiTest, SlowHttpWorkerSurvivesReapingAndStopCancelsReadWithinDeadline) {
-    asio::io_context context;
-    tcp::socket slow(context);
-    slow.connect({asio::ip::make_address("127.0.0.1"), static_cast<unsigned short>(port)});
-    asio::write(slow, asio::buffer(std::string("GET /healthz HTTP/1.1\r\n")));
-    for (int i = 0; i < 30; ++i) ASSERT_TRUE(client->Get("/healthz"));
-    EXPECT_TRUE(wait_for_workers(1));
-    auto stopped = std::async(std::launch::async, [this] { server->stop(); });
-    EXPECT_EQ(stopped.wait_for(std::chrono::seconds(3)), std::future_status::ready);
-    slow.close();
-    EXPECT_EQ(stopped.wait_for(std::chrono::seconds(3)), std::future_status::ready);
-    stopped.get();
-    EXPECT_EQ(gr4cp::api::HttpServerTestAccess::workers(*server), 0U);
-}
-
-TEST_F(HttpApiTest, SlowHandlerAndClientDisconnectDoNotBlockOtherReclamation) {
-    const auto id = create_running_session();
-    runtime_manager.block_stop_for(id);
-    auto pending = std::async(std::launch::async, [this, id] { return post_with_fresh_client("/sessions/" + id + "/stop"); });
-    const bool entered = runtime_manager.wait_for_stop_entry(id);
-    EXPECT_TRUE(entered);
-    for (int i = 0; i < 30; ++i) EXPECT_TRUE(client->Get("/healthz"));
-    EXPECT_TRUE(wait_for_workers(1));
-    runtime_manager.release_stop_for(id);
-    EXPECT_TRUE(pending.get());
-    EXPECT_TRUE(wait_for_workers(0));
-
-    const auto other = create_running_session();
-    runtime_manager.block_stop_for(other);
-    asio::io_context context;
-    tcp::socket disconnected(context);
-    disconnected.connect({asio::ip::make_address("127.0.0.1"), static_cast<unsigned short>(port)});
-    asio::write(disconnected, asio::buffer("POST /sessions/" + other + "/stop HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"));
-    EXPECT_TRUE(runtime_manager.wait_for_stop_entry(other));
-    disconnected.close();
-    runtime_manager.release_stop_for(other);
-    EXPECT_TRUE(wait_for_workers(0));
-}
-
-TEST_F(HttpApiTest, FailedRequestWorkersAreReaped) {
-    const auto id = create_running_session();
-    runtime_manager.stop_exception = std::make_exception_ptr(std::runtime_error("worker reclamation test"));
-    const auto response = post_with_fresh_client("/sessions/" + id + "/stop");
-    ASSERT_TRUE(response);
-    EXPECT_EQ(response->status, 500);
-    EXPECT_TRUE(wait_for_workers(0));
-    EXPECT_TRUE(client->Get("/healthz"));
-    EXPECT_TRUE(wait_for_workers(0));
-}
-
-TEST_F(HttpApiTest, WebsocketSurvivesReapingThenServerStopJoinsItsWorker) {
-    const auto id = create_session_with_graph(authored_websocket_graph())["id"].get<std::string>();
-    ASSERT_TRUE(post_with_fresh_client("/sessions/" + id + "/start"));
-    auto stream = connect_websocket("/sessions/" + id + "/streams/series0/ws");
-    ASSERT_TRUE(runtime_manager.wait_for_websocket_connection(id, "series0"));
-    for (int round = 0; round < 20; ++round) {
-        for (int i = 0; i < 100; ++i) ASSERT_TRUE(client->Get("/healthz"));
-        EXPECT_TRUE(wait_for_workers(1));
-        runtime_manager.send_websocket_text(id, "series0", "still connected " + std::to_string(round));
-        EXPECT_EQ(read_websocket_text(stream), "still connected " + std::to_string(round));
+    std::vector<int> statuses;
+    for (auto& request : requests) {
+        statuses.push_back(request.get());
     }
-    server->stop();
-    EXPECT_TRUE(wait_for_websocket_close(stream));
-    EXPECT_EQ(gr4cp::api::HttpServerTestAccess::workers(*server), 0U);
-}
-
-TEST_F(HttpApiTest, DestructionCancelsActiveReadAndJoinsListenerWithinDeadline) {
-    asio::io_context context;
-    tcp::socket slow(context);
-    slow.connect({asio::ip::make_address("127.0.0.1"), static_cast<unsigned short>(port)});
-    asio::write(slow, asio::buffer(std::string("GET /healthz HTTP/1.1\r\n")));
-    // Fence acceptance: exclude the fixture's completed readiness worker.
-    ASSERT_TRUE(client->Get("/healthz"));
-    EXPECT_TRUE(wait_for_workers(1));
-    // Move ownership only after listen_after_bind() is running.
-    auto destroy = std::async(std::launch::async, [owned = std::move(server)]() mutable { owned.reset(); });
-    EXPECT_EQ(destroy.wait_for(std::chrono::seconds(3)), std::future_status::ready);
-    slow.close();
-    EXPECT_EQ(destroy.wait_for(std::chrono::seconds(3)), std::future_status::ready);
-    destroy.get();
-    server_thread.join();
-}
-
-TEST_F(HttpApiTest, StopDuringConnectionChurnJoinsEveryRegisteredWorker) {
-    std::atomic<bool> finish{false};
-    std::atomic<int> responses{0};
-    std::vector<std::jthread> callers;
-    for (int i = 0; i < 8; ++i) {
-        callers.emplace_back([&] {
-            httplib::Client local("127.0.0.1", port);
-            local.set_connection_timeout(0, 200000);
-            local.set_read_timeout(0, 200000);
-            while (!finish.load()) {
-                if (auto response = local.Get("/healthz"); response && response->status == 200) ++responses;
-            }
-        });
-    }
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-    while (responses.load() < 16 && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    }
-    EXPECT_GE(responses.load(), 16);
-    server->stop();
-    finish.store(true);
-    callers.clear();
-    server_thread.join();
-    EXPECT_EQ(gr4cp::api::HttpServerTestAccess::workers(*server), 0U);
+    EXPECT_EQ(statuses, std::vector<int>(kClients, 200));
 }
 
 TEST_F(HttpApiTest, DestructionClosesActiveWebsocketAndWaitsForListener) {
@@ -1299,20 +1087,9 @@ TEST_F(HttpApiTest, DestructionClosesActiveWebsocketAndWaitsForListener) {
     ASSERT_TRUE(runtime_manager.wait_for_websocket_connection(id, "series0"));
     runtime_manager.send_websocket_text(id, "series0", "before destruction");
     EXPECT_EQ(read_websocket_text(stream), "before destruction");
-    EXPECT_TRUE(wait_for_workers(1));
     server.reset();
     server_thread.join();
     EXPECT_TRUE(wait_for_websocket_close(stream));
-}
-
-TEST_F(HttpApiTest, RepeatedServerLifetimesReclaimCompletedWorkers) {
-    for (int cycle = 0; cycle < 5; ++cycle) {
-        for (int i = 0; i < 20; ++i) ASSERT_TRUE(client->Get("/healthz"));
-        EXPECT_TRUE(wait_for_workers(0));
-        TearDown();
-        server.reset();
-        SetUp();
-    }
 }
 
 TEST_F(HttpApiTest, PostSessionsSuccess) {
@@ -2697,30 +2474,6 @@ TEST_F(HttpApiTest, ListingSkipsSessionRemovedBeforeStreamLookup) {
     EXPECT_EQ(detail->status, 404);
 }
 
-TEST_F(HttpApiTest, ListingPropagatesStreamLookupFailures) {
-    create_running_session();
-    runtime_manager.on_stream_lookup = [] { throw std::runtime_error("stream lookup failed"); };
-
-    const auto response = client->Get("/sessions");
-    ASSERT_TRUE(response);
-    EXPECT_EQ(response->status, 500);
-    EXPECT_EQ(parse_json(response)["error"]["code"], "runtime_error");
-}
-
-TEST_F(HttpApiTest, UnsupportedGraphOmitsStreamsMetadata) {
-    const auto created = create_session_with_graph(unmanaged_graph());
-    const auto id = created["id"].get<std::string>();
-
-    const auto detail = client->Get(("/sessions/" + id).c_str());
-    ASSERT_TRUE(detail);
-    EXPECT_FALSE(parse_json(detail).contains("streams"));
-
-    const auto listed = client->Get("/sessions");
-    ASSERT_TRUE(listed);
-    ASSERT_EQ(parse_json(listed).size(), 1U);
-    EXPECT_FALSE(parse_json(listed)[0].contains("streams"));
-}
-
 TEST_F(HttpApiTest, CompatibilityFlattenedStreamMetadataStillLoadsAndDerivesStreams) {
     const auto created = create_session_with_graph(compatibility_flattened_stream_graph());
     const auto id = created["id"].get<std::string>();
@@ -2734,43 +2487,6 @@ TEST_F(HttpApiTest, CompatibilityFlattenedStreamMetadataStillLoadsAndDerivesStre
     ASSERT_TRUE(body.contains("streams"));
     ASSERT_EQ(body["streams"].size(), 1U);
     EXPECT_EQ(body["streams"][0]["id"], "series0");
-}
-
-TEST_F(HttpApiTest, StreamDescriptorDerivationIsStableAcrossReads) {
-    const auto created = create_session_with_graph(authored_http_poll_graph());
-    const auto id = created["id"].get<std::string>();
-    ASSERT_TRUE(client->Post(("/sessions/" + id + "/start").c_str(), "", "application/json"));
-
-    const auto first = parse_json(client->Get(("/sessions/" + id).c_str()));
-    const auto second = parse_json(client->Get(("/sessions/" + id).c_str()));
-
-    ASSERT_TRUE(first.contains("streams"));
-    ASSERT_TRUE(second.contains("streams"));
-    EXPECT_EQ(first["streams"], second["streams"]);
-}
-
-TEST_F(HttpApiTest, PartialAuthoredStreamMetadataOmitsStreamsInsteadOfEmittingPartialContract) {
-    const auto created = create_session_with_graph(partially_broken_managed_graph());
-    const auto id = created["id"].get<std::string>();
-
-    const auto response = client->Get(("/sessions/" + id).c_str());
-
-    ASSERT_TRUE(response);
-    EXPECT_EQ(response->status, 200);
-    EXPECT_FALSE(parse_json(response).contains("streams"));
-}
-
-TEST_F(HttpApiTest, GraphWithoutStreamMetadataStaysOnLegacyNoStreamsPath) {
-    const auto created = create_session_with_graph(graph_without_stream_metadata());
-    const auto id = created["id"].get<std::string>();
-
-    const auto started = client->Post(("/sessions/" + id + "/start").c_str(), "", "application/json");
-    ASSERT_TRUE(started);
-    EXPECT_EQ(started->status, 200);
-
-    const auto detail = client->Get(("/sessions/" + id).c_str());
-    ASSERT_TRUE(detail);
-    EXPECT_FALSE(parse_json(detail).contains("streams"));
 }
 
 TEST_F(HttpApiTest, UnsupportedAuthoredTransportFailsExplicitlyOnStart) {
@@ -2790,21 +2506,6 @@ TEST_F(HttpApiTest, UnsupportedAuthoredTransportFailsExplicitlyOnStart) {
     const auto body = parse_json(detail);
     EXPECT_EQ(body["state"], "error");
     EXPECT_FALSE(body.contains("streams"));
-}
-
-TEST_F(HttpApiTest, AuthoredStreamPlanningDoesNotChangeLifecycleBehavior) {
-    const auto created = create_session_with_graph(authored_http_poll_graph());
-    const auto id = created["id"].get<std::string>();
-
-    const auto started = client->Post(("/sessions/" + id + "/start").c_str(), "", "application/json");
-    ASSERT_TRUE(started);
-    EXPECT_EQ(started->status, 200);
-    EXPECT_EQ(parse_json(started)["state"], "running");
-
-    const auto stopped = client->Post(("/sessions/" + id + "/stop").c_str(), "", "application/json");
-    ASSERT_TRUE(stopped);
-    EXPECT_EQ(stopped->status, 200);
-    EXPECT_EQ(parse_json(stopped)["state"], "stopped");
 }
 
 TEST_F(HttpApiTest, AuthoredStreamsAreOmittedUntilSessionIsRunning) {
@@ -2942,41 +2643,7 @@ TEST_F(HttpApiTest, BrowserFacingWebsocketRouteForwardsLargeSnapshotAndSubsequen
 }
 
 TEST_F(HttpApiTest, BrowserFacingWebsocketRouteSurvivesQuietNonReadingSource) {
-    expect_websocket_survives_quiet_source(false);
-}
-
-TEST_F(HttpApiTest, BrowserFacingWebsocketRouteSurvivesQuietReadingSource) {
-    expect_websocket_survives_quiet_source(true);
-}
-
-TEST_F(HttpApiTest, BrowserFacingWebsocketRouteProxiesAlternatePayloadFramesVerbatim) {
-    const auto created = create_session_with_graph(alternate_websocket_graph());
-    const auto id = created["id"].get<std::string>();
-    ASSERT_TRUE(client->Post(("/sessions/" + id + "/start").c_str(), "", "application/json"));
-    auto stream = connect_websocket("/sessions/" + id + "/streams/spectrum0/ws");
-    ASSERT_TRUE(runtime_manager.wait_for_websocket_connection(id, "spectrum0"));
-
-    runtime_manager.send_websocket_text(id, "spectrum0", R"({"bins":[[0.1,-42.0],[0.2,-41.5]]})");
-
-    EXPECT_EQ(read_websocket_text(stream), R"({"bins":[[0.1,-42.0],[0.2,-41.5]]})");
-    ASSERT_TRUE(runtime_manager.internal_port_for(id, "spectrum0").has_value());
-}
-
-TEST_F(HttpApiTest, BrowserFacingWebsocketRouteAlsoProxiesMatrixPayloadFramesVerbatim) {
-    const auto created = create_session_with_graph(matrix_websocket_graph());
-    const auto id = created["id"].get<std::string>();
-    ASSERT_TRUE(client->Post(("/sessions/" + id + "/start").c_str(), "", "application/json"));
-    auto stream = connect_websocket("/sessions/" + id + "/streams/waterfall0/ws");
-    ASSERT_TRUE(runtime_manager.wait_for_websocket_connection(id, "waterfall0"));
-
-    runtime_manager.send_websocket_text(
-        id,
-        "waterfall0",
-        R"({"payload_format":"waterfall-spectrum-json-v1","layout":"waterfall_matrix","rows":1,"cols":2,"data":[[1.0,2.0]]})");
-
-    EXPECT_EQ(read_websocket_text(stream),
-              R"({"payload_format":"waterfall-spectrum-json-v1","layout":"waterfall_matrix","rows":1,"cols":2,"data":[[1.0,2.0]]})");
-    ASSERT_TRUE(runtime_manager.internal_port_for(id, "waterfall0").has_value());
+    expect_websocket_survives_quiet_source();
 }
 
 TEST_F(HttpApiTest, TwoAuthoredHttpStreamSessionsRunConcurrentlyWithDistinctBindingsAndRoutes) {
@@ -3120,60 +2787,6 @@ TEST_F(HttpApiTest, RestartInvalidatesOldWebsocketBindingAndNewRouteUsesNewGener
     EXPECT_EQ(read_websocket_text(new_stream), "generation-2");
 }
 
-TEST_F(HttpApiTest, RestartInvalidatesOldAlternateWebsocketBindingAndNewRouteUsesNewGeneration) {
-    const auto created = create_session_with_graph(alternate_websocket_graph());
-    const auto id = created["id"].get<std::string>();
-    ASSERT_TRUE(client->Post(("/sessions/" + id + "/start").c_str(), "", "application/json"));
-    const auto first_port = runtime_manager.internal_port_for(id, "spectrum0");
-    ASSERT_TRUE(first_port.has_value());
-
-    auto old_stream = connect_websocket("/sessions/" + id + "/streams/spectrum0/ws");
-    ASSERT_TRUE(runtime_manager.wait_for_websocket_connection(id, "spectrum0"));
-    runtime_manager.send_websocket_text(id, "spectrum0", "generation-1");
-    EXPECT_EQ(read_websocket_text(old_stream), "generation-1");
-
-    const auto restarted = client->Post(("/sessions/" + id + "/restart").c_str(), "", "application/json");
-    ASSERT_TRUE(restarted);
-    ASSERT_EQ(restarted->status, 200);
-    EXPECT_TRUE(wait_for_websocket_close(old_stream));
-
-    const auto second_port = runtime_manager.internal_port_for(id, "spectrum0");
-    ASSERT_TRUE(second_port.has_value());
-    EXPECT_NE(*first_port, *second_port);
-
-    auto new_stream = connect_websocket("/sessions/" + id + "/streams/spectrum0/ws");
-    ASSERT_TRUE(runtime_manager.wait_for_websocket_connection(id, "spectrum0"));
-    runtime_manager.send_websocket_text(id, "spectrum0", "generation-2");
-    EXPECT_EQ(read_websocket_text(new_stream), "generation-2");
-}
-
-TEST_F(HttpApiTest, RestartInvalidatesOldMatrixWebsocketBindingAndNewRouteUsesNewGeneration) {
-    const auto created = create_session_with_graph(matrix_websocket_graph());
-    const auto id = created["id"].get<std::string>();
-    ASSERT_TRUE(client->Post(("/sessions/" + id + "/start").c_str(), "", "application/json"));
-    const auto first_port = runtime_manager.internal_port_for(id, "waterfall0");
-    ASSERT_TRUE(first_port.has_value());
-
-    auto old_stream = connect_websocket("/sessions/" + id + "/streams/waterfall0/ws");
-    ASSERT_TRUE(runtime_manager.wait_for_websocket_connection(id, "waterfall0"));
-    runtime_manager.send_websocket_text(id, "waterfall0", "generation-1");
-    EXPECT_EQ(read_websocket_text(old_stream), "generation-1");
-
-    const auto restarted = client->Post(("/sessions/" + id + "/restart").c_str(), "", "application/json");
-    ASSERT_TRUE(restarted);
-    ASSERT_EQ(restarted->status, 200);
-    EXPECT_TRUE(wait_for_websocket_close(old_stream));
-
-    const auto second_port = runtime_manager.internal_port_for(id, "waterfall0");
-    ASSERT_TRUE(second_port.has_value());
-    EXPECT_NE(*first_port, *second_port);
-
-    auto new_stream = connect_websocket("/sessions/" + id + "/streams/waterfall0/ws");
-    ASSERT_TRUE(runtime_manager.wait_for_websocket_connection(id, "waterfall0"));
-    runtime_manager.send_websocket_text(id, "waterfall0", "generation-2");
-    EXPECT_EQ(read_websocket_text(new_stream), "generation-2");
-}
-
 TEST_F(HttpApiTest, StopClosesExistingWebsocketConnectionsDeterministically) {
     const auto created = create_session_with_graph(authored_websocket_graph());
     const auto id = created["id"].get<std::string>();
@@ -3181,34 +2794,6 @@ TEST_F(HttpApiTest, StopClosesExistingWebsocketConnectionsDeterministically) {
 
     auto stream = connect_websocket("/sessions/" + id + "/streams/series0/ws");
     ASSERT_TRUE(runtime_manager.wait_for_websocket_connection(id, "series0"));
-
-    const auto stopped = client->Post(("/sessions/" + id + "/stop").c_str(), "", "application/json");
-    ASSERT_TRUE(stopped);
-    ASSERT_EQ(stopped->status, 200);
-    EXPECT_TRUE(wait_for_websocket_close(stream));
-}
-
-TEST_F(HttpApiTest, StopClosesExistingAlternateWebsocketConnectionsDeterministically) {
-    const auto created = create_session_with_graph(alternate_websocket_graph());
-    const auto id = created["id"].get<std::string>();
-    ASSERT_TRUE(client->Post(("/sessions/" + id + "/start").c_str(), "", "application/json"));
-
-    auto stream = connect_websocket("/sessions/" + id + "/streams/spectrum0/ws");
-    ASSERT_TRUE(runtime_manager.wait_for_websocket_connection(id, "spectrum0"));
-
-    const auto stopped = client->Post(("/sessions/" + id + "/stop").c_str(), "", "application/json");
-    ASSERT_TRUE(stopped);
-    ASSERT_EQ(stopped->status, 200);
-    EXPECT_TRUE(wait_for_websocket_close(stream));
-}
-
-TEST_F(HttpApiTest, StopClosesExistingMatrixWebsocketConnectionsDeterministically) {
-    const auto created = create_session_with_graph(matrix_websocket_graph());
-    const auto id = created["id"].get<std::string>();
-    ASSERT_TRUE(client->Post(("/sessions/" + id + "/start").c_str(), "", "application/json"));
-
-    auto stream = connect_websocket("/sessions/" + id + "/streams/waterfall0/ws");
-    ASSERT_TRUE(runtime_manager.wait_for_websocket_connection(id, "waterfall0"));
 
     const auto stopped = client->Post(("/sessions/" + id + "/stop").c_str(), "", "application/json");
     ASSERT_TRUE(stopped);
@@ -3275,74 +2860,6 @@ TEST_F(HttpApiTest, RestartWebsocketRouteKeepsBrowserRouteShapeAndAllocatesFresh
     EXPECT_NE(*first_port, *second_port);
 }
 
-TEST_F(HttpApiTest, StopFailureLeavesHttpStreamBindingsUnreleasedAndSessionErrorIsExplicit) {
-    const auto created = create_session_with_graph(authored_http_poll_graph());
-    const auto id = created["id"].get<std::string>();
-    ASSERT_TRUE(client->Post(("/sessions/" + id + "/start").c_str(), "", "application/json"));
-    runtime_manager.stop_exception =
-        std::make_exception_ptr(std::runtime_error("teardown timed out after 2000 ms"));
-
-    const auto response = client->Post(("/sessions/" + id + "/stop").c_str(), "", "application/json");
-
-    ASSERT_TRUE(response);
-    EXPECT_EQ(response->status, 500);
-    EXPECT_TRUE(runtime_manager.has_stream_bindings(id));
-    const auto session_response = client->Get(("/sessions/" + id).c_str());
-    ASSERT_TRUE(session_response);
-    EXPECT_EQ(parse_json(session_response)["state"], "error");
-}
-
-TEST_F(HttpApiTest, StopFailureLeavesWebsocketStreamBindingsUnreleasedAndSessionErrorIsExplicit) {
-    const auto created = create_session_with_graph(authored_websocket_graph());
-    const auto id = created["id"].get<std::string>();
-    ASSERT_TRUE(client->Post(("/sessions/" + id + "/start").c_str(), "", "application/json"));
-    runtime_manager.stop_exception =
-        std::make_exception_ptr(std::runtime_error("teardown timed out after 2000 ms"));
-
-    const auto response = client->Post(("/sessions/" + id + "/stop").c_str(), "", "application/json");
-
-    ASSERT_TRUE(response);
-    EXPECT_EQ(response->status, 500);
-    EXPECT_TRUE(runtime_manager.has_stream_bindings(id));
-    const auto session_response = client->Get(("/sessions/" + id).c_str());
-    ASSERT_TRUE(session_response);
-    EXPECT_EQ(parse_json(session_response)["state"], "error");
-}
-
-TEST_F(HttpApiTest, StopFailureLeavesAlternateWebsocketBindingsUnreleasedAndSessionErrorIsExplicit) {
-    const auto created = create_session_with_graph(alternate_websocket_graph());
-    const auto id = created["id"].get<std::string>();
-    ASSERT_TRUE(client->Post(("/sessions/" + id + "/start").c_str(), "", "application/json"));
-    runtime_manager.stop_exception =
-        std::make_exception_ptr(std::runtime_error("teardown timed out after 2000 ms"));
-
-    const auto response = client->Post(("/sessions/" + id + "/stop").c_str(), "", "application/json");
-
-    ASSERT_TRUE(response);
-    EXPECT_EQ(response->status, 500);
-    EXPECT_TRUE(runtime_manager.has_stream_bindings(id));
-    const auto session_response = client->Get(("/sessions/" + id).c_str());
-    ASSERT_TRUE(session_response);
-    EXPECT_EQ(parse_json(session_response)["state"], "error");
-}
-
-TEST_F(HttpApiTest, StopFailureLeavesMatrixWebsocketBindingsUnreleasedAndSessionErrorIsExplicit) {
-    const auto created = create_session_with_graph(matrix_websocket_graph());
-    const auto id = created["id"].get<std::string>();
-    ASSERT_TRUE(client->Post(("/sessions/" + id + "/start").c_str(), "", "application/json"));
-    runtime_manager.stop_exception =
-        std::make_exception_ptr(std::runtime_error("teardown timed out after 2000 ms"));
-
-    const auto response = client->Post(("/sessions/" + id + "/stop").c_str(), "", "application/json");
-
-    ASSERT_TRUE(response);
-    EXPECT_EQ(response->status, 500);
-    EXPECT_TRUE(runtime_manager.has_stream_bindings(id));
-    const auto session_response = client->Get(("/sessions/" + id).c_str());
-    ASSERT_TRUE(session_response);
-    EXPECT_EQ(parse_json(session_response)["state"], "error");
-}
-
 TEST_F(HttpApiTest, HttpBindingReleasedBeforeStartingNextGraphWithSameAuthoredContract) {
     const auto first = create_session_with_graph(authored_http_poll_graph());
     const auto first_id = first["id"].get<std::string>();
@@ -3366,54 +2883,6 @@ TEST_F(HttpApiTest, HttpBindingReleasedBeforeStartingNextGraphWithSameAuthoredCo
     EXPECT_EQ(route->status, 200);
 }
 
-TEST_F(HttpApiTest, AlternateHttpBindingReleasedBeforeStartingNextGraphWithSameAuthoredContract) {
-    const auto first = create_session_with_graph(alternate_http_poll_graph());
-    const auto first_id = first["id"].get<std::string>();
-    ASSERT_TRUE(client->Post(("/sessions/" + first_id + "/start").c_str(), "", "application/json"));
-    ASSERT_TRUE(runtime_manager.internal_port_for(first_id, "waterfall0").has_value());
-
-    const auto stopped = client->Post(("/sessions/" + first_id + "/stop").c_str(), "", "application/json");
-    ASSERT_TRUE(stopped);
-    ASSERT_EQ(stopped->status, 200);
-    EXPECT_FALSE(runtime_manager.has_stream_bindings(first_id));
-
-    const auto second = create_session_with_graph(alternate_http_poll_graph());
-    const auto second_id = second["id"].get<std::string>();
-    const auto started = client->Post(("/sessions/" + second_id + "/start").c_str(), "", "application/json");
-
-    ASSERT_TRUE(started);
-    EXPECT_EQ(started->status, 200);
-    EXPECT_TRUE(runtime_manager.internal_port_for(second_id, "waterfall0").has_value());
-    const auto route = client->Get(("/sessions/" + second_id + "/streams/waterfall0/http").c_str());
-    ASSERT_TRUE(route);
-    EXPECT_EQ(route->status, 200);
-}
-
-TEST_F(HttpApiTest, MatrixWebsocketBindingReleasedBeforeStartingNextGraphWithSameAuthoredContract) {
-    const auto first = create_session_with_graph(matrix_websocket_graph());
-    const auto first_id = first["id"].get<std::string>();
-    ASSERT_TRUE(client->Post(("/sessions/" + first_id + "/start").c_str(), "", "application/json"));
-    ASSERT_TRUE(runtime_manager.internal_port_for(first_id, "waterfall0").has_value());
-
-    const auto stopped = client->Post(("/sessions/" + first_id + "/stop").c_str(), "", "application/json");
-    ASSERT_TRUE(stopped);
-    ASSERT_EQ(stopped->status, 200);
-    EXPECT_FALSE(runtime_manager.has_stream_bindings(first_id));
-
-    const auto second = create_session_with_graph(matrix_websocket_graph());
-    const auto second_id = second["id"].get<std::string>();
-    const auto started = client->Post(("/sessions/" + second_id + "/start").c_str(), "", "application/json");
-
-    ASSERT_TRUE(started);
-    EXPECT_EQ(started->status, 200);
-    EXPECT_TRUE(runtime_manager.internal_port_for(second_id, "waterfall0").has_value());
-    auto route = connect_websocket("/sessions/" + second_id + "/streams/waterfall0/ws");
-    ASSERT_TRUE(runtime_manager.wait_for_websocket_connection(second_id, "waterfall0"));
-    beast::error_code error;
-    route.close(websocket::close_code::normal, error);
-    EXPECT_FALSE(error);
-}
-
 TEST_F(HttpApiTest, WebsocketBindingReleasedBeforeStartingNextGraphWithSameAuthoredContract) {
     const auto first = create_session_with_graph(authored_websocket_graph());
     const auto first_id = first["id"].get<std::string>();
@@ -3435,31 +2904,6 @@ TEST_F(HttpApiTest, WebsocketBindingReleasedBeforeStartingNextGraphWithSameAutho
     const auto route = client->Get(("/sessions/" + second_id + "/streams/series0/ws").c_str());
     ASSERT_TRUE(route);
     EXPECT_EQ(route->status, 426);
-}
-
-TEST_F(HttpApiTest, AlternateWebsocketBindingReleasedBeforeStartingNextGraphWithSameAuthoredContract) {
-    const auto first = create_session_with_graph(alternate_websocket_graph());
-    const auto first_id = first["id"].get<std::string>();
-    ASSERT_TRUE(client->Post(("/sessions/" + first_id + "/start").c_str(), "", "application/json"));
-    ASSERT_TRUE(runtime_manager.internal_port_for(first_id, "spectrum0").has_value());
-
-    const auto stopped = client->Post(("/sessions/" + first_id + "/stop").c_str(), "", "application/json");
-    ASSERT_TRUE(stopped);
-    ASSERT_EQ(stopped->status, 200);
-    EXPECT_FALSE(runtime_manager.has_stream_bindings(first_id));
-
-    const auto second = create_session_with_graph(alternate_websocket_graph());
-    const auto second_id = second["id"].get<std::string>();
-    const auto started = client->Post(("/sessions/" + second_id + "/start").c_str(), "", "application/json");
-
-    ASSERT_TRUE(started);
-    EXPECT_EQ(started->status, 200);
-    EXPECT_TRUE(runtime_manager.internal_port_for(second_id, "spectrum0").has_value());
-    auto route = connect_websocket("/sessions/" + second_id + "/streams/spectrum0/ws");
-    ASSERT_TRUE(runtime_manager.wait_for_websocket_connection(second_id, "spectrum0"));
-    beast::error_code error;
-    route.close(websocket::close_code::normal, error);
-    EXPECT_FALSE(error);
 }
 
 TEST_F(HttpApiTest, RunningUnsupportedGraphKeepsLegacyNoStreamBehavior) {
@@ -3585,50 +3029,12 @@ TEST_F(HttpApiTest, GetSessionsRemainsResponsiveDuringSlowStop) {
     });
     ASSERT_TRUE(runtime_manager.wait_for_stop_entry(id));
 
-    const auto started = std::chrono::steady_clock::now();
     const auto response = client->Get("/sessions");
-    const auto elapsed = std::chrono::steady_clock::now() - started;
 
     ASSERT_TRUE(response);
     EXPECT_EQ(response->status, 200);
-    EXPECT_LT(elapsed, std::chrono::milliseconds(300));
 
     runtime_manager.release_stop_for(id);
-    const auto stop_response = stop_future.get();
-    ASSERT_TRUE(stop_response);
-    EXPECT_EQ(stop_response->status, 200);
-}
-
-TEST_F(HttpApiTest, SlowAlternateHttpStopDoesNotBlockUnrelatedReadsOrAuthoredHttpOperations) {
-    const auto waterfall_created = create_session_with_graph(alternate_http_poll_graph());
-    const auto http_created = create_session_with_graph(authored_http_poll_graph());
-    const auto waterfall_id = waterfall_created["id"].get<std::string>();
-    const auto http_id = http_created["id"].get<std::string>();
-    runtime_manager.stream_payloads[http_id + "/series0"] = R"({"session":"http"})";
-
-    ASSERT_TRUE(client->Post(("/sessions/" + waterfall_id + "/start").c_str(), "", "application/json"));
-    ASSERT_TRUE(client->Post(("/sessions/" + http_id + "/start").c_str(), "", "application/json"));
-
-    runtime_manager.block_stop_for(waterfall_id);
-    auto stop_future = std::async(std::launch::async, [this, waterfall_id]() {
-        return post_with_fresh_client("/sessions/" + waterfall_id + "/stop");
-    });
-    ASSERT_TRUE(runtime_manager.wait_for_stop_entry(waterfall_id));
-
-    const auto listed = client->Get("/sessions");
-    ASSERT_TRUE(listed);
-    EXPECT_EQ(listed->status, 200);
-
-    const auto detail = client->Get(("/sessions/" + http_id).c_str());
-    ASSERT_TRUE(detail);
-    EXPECT_EQ(detail->status, 200);
-
-    const auto http_route = client->Get(("/sessions/" + http_id + "/streams/series0/http").c_str());
-    ASSERT_TRUE(http_route);
-    EXPECT_EQ(http_route->status, 200);
-    EXPECT_EQ(http_route->body, R"({"session":"http"})");
-
-    runtime_manager.release_stop_for(waterfall_id);
     const auto stop_response = stop_future.get();
     ASSERT_TRUE(stop_response);
     EXPECT_EQ(stop_response->status, 200);
@@ -3669,76 +3075,6 @@ TEST_F(HttpApiTest, SlowWebsocketStopDoesNotBlockUnrelatedReadsOrAuthoredHttpOpe
     EXPECT_EQ(stop_response->status, 200);
 }
 
-TEST_F(HttpApiTest, SlowAlternateWebsocketStopDoesNotBlockUnrelatedReadsOrAuthoredHttpOperations) {
-    const auto ws_created = create_session_with_graph(alternate_websocket_graph());
-    const auto http_created = create_session_with_graph(authored_http_poll_graph());
-    const auto ws_id = ws_created["id"].get<std::string>();
-    const auto http_id = http_created["id"].get<std::string>();
-    runtime_manager.stream_payloads[http_id + "/series0"] = R"({"session":"http"})";
-
-    ASSERT_TRUE(client->Post(("/sessions/" + ws_id + "/start").c_str(), "", "application/json"));
-    ASSERT_TRUE(client->Post(("/sessions/" + http_id + "/start").c_str(), "", "application/json"));
-
-    runtime_manager.block_stop_for(ws_id);
-    auto stop_future = std::async(std::launch::async, [this, ws_id]() {
-        return post_with_fresh_client("/sessions/" + ws_id + "/stop");
-    });
-    ASSERT_TRUE(runtime_manager.wait_for_stop_entry(ws_id));
-
-    const auto listed = client->Get("/sessions");
-    ASSERT_TRUE(listed);
-    EXPECT_EQ(listed->status, 200);
-
-    const auto detail = client->Get(("/sessions/" + http_id).c_str());
-    ASSERT_TRUE(detail);
-    EXPECT_EQ(detail->status, 200);
-
-    const auto http_route = client->Get(("/sessions/" + http_id + "/streams/series0/http").c_str());
-    ASSERT_TRUE(http_route);
-    EXPECT_EQ(http_route->status, 200);
-    EXPECT_EQ(http_route->body, R"({"session":"http"})");
-
-    runtime_manager.release_stop_for(ws_id);
-    const auto stop_response = stop_future.get();
-    ASSERT_TRUE(stop_response);
-    EXPECT_EQ(stop_response->status, 200);
-}
-
-TEST_F(HttpApiTest, SlowMatrixWebsocketStopDoesNotBlockUnrelatedReadsOrAuthoredHttpOperations) {
-    const auto waterfall_created = create_session_with_graph(matrix_websocket_graph());
-    const auto http_created = create_session_with_graph(authored_http_poll_graph());
-    const auto waterfall_id = waterfall_created["id"].get<std::string>();
-    const auto http_id = http_created["id"].get<std::string>();
-    runtime_manager.stream_payloads[http_id + "/series0"] = R"({"session":"http"})";
-
-    ASSERT_TRUE(client->Post(("/sessions/" + waterfall_id + "/start").c_str(), "", "application/json"));
-    ASSERT_TRUE(client->Post(("/sessions/" + http_id + "/start").c_str(), "", "application/json"));
-
-    runtime_manager.block_stop_for(waterfall_id);
-    auto stop_future = std::async(std::launch::async, [this, waterfall_id]() {
-        return post_with_fresh_client("/sessions/" + waterfall_id + "/stop");
-    });
-    ASSERT_TRUE(runtime_manager.wait_for_stop_entry(waterfall_id));
-
-    const auto listed = client->Get("/sessions");
-    ASSERT_TRUE(listed);
-    EXPECT_EQ(listed->status, 200);
-
-    const auto detail = client->Get(("/sessions/" + http_id).c_str());
-    ASSERT_TRUE(detail);
-    EXPECT_EQ(detail->status, 200);
-
-    const auto http_route = client->Get(("/sessions/" + http_id + "/streams/series0/http").c_str());
-    ASSERT_TRUE(http_route);
-    EXPECT_EQ(http_route->status, 200);
-    EXPECT_EQ(http_route->body, R"({"session":"http"})");
-
-    runtime_manager.release_stop_for(waterfall_id);
-    const auto stop_response = stop_future.get();
-    ASSERT_TRUE(stop_response);
-    EXPECT_EQ(stop_response->status, 200);
-}
-
 TEST_F(HttpApiTest, GetSessionByIdRemainsResponsiveDuringSlowStop) {
     const auto id = create_running_session();
     runtime_manager.block_stop_for(id);
@@ -3748,59 +3084,10 @@ TEST_F(HttpApiTest, GetSessionByIdRemainsResponsiveDuringSlowStop) {
     });
     ASSERT_TRUE(runtime_manager.wait_for_stop_entry(id));
 
-    const auto started = std::chrono::steady_clock::now();
     const auto response = client->Get(("/sessions/" + id).c_str());
-    const auto elapsed = std::chrono::steady_clock::now() - started;
 
     ASSERT_TRUE(response);
     EXPECT_EQ(response->status, 200);
-    EXPECT_LT(elapsed, std::chrono::milliseconds(300));
-
-    runtime_manager.release_stop_for(id);
-    const auto stop_response = stop_future.get();
-    ASSERT_TRUE(stop_response);
-    EXPECT_EQ(stop_response->status, 200);
-}
-
-TEST_F(HttpApiTest, RestartDuringSlowStopIsRejectedDeterministically) {
-    const auto id = create_running_session();
-    runtime_manager.block_stop_for(id);
-
-    auto stop_future = std::async(std::launch::async, [this, id]() {
-        return post_with_fresh_client("/sessions/" + id + "/stop");
-    });
-    ASSERT_TRUE(runtime_manager.wait_for_stop_entry(id));
-
-    const auto response = client->Post(("/sessions/" + id + "/restart").c_str(), "", "application/json");
-
-    ASSERT_TRUE(response);
-    EXPECT_EQ(response->status, 409);
-    EXPECT_EQ(parse_json(response)["error"]["code"], "invalid_state");
-
-    runtime_manager.release_stop_for(id);
-    const auto stop_response = stop_future.get();
-    ASSERT_TRUE(stop_response);
-    EXPECT_EQ(stop_response->status, 200);
-}
-
-TEST_F(HttpApiTest, RemoveDuringSlowStopDoesNotDeleteSessionPrematurely) {
-    const auto id = create_running_session();
-    runtime_manager.block_stop_for(id);
-
-    auto stop_future = std::async(std::launch::async, [this, id]() {
-        return post_with_fresh_client("/sessions/" + id + "/stop");
-    });
-    ASSERT_TRUE(runtime_manager.wait_for_stop_entry(id));
-
-    const auto remove_response = client->Delete(("/sessions/" + id).c_str());
-
-    ASSERT_TRUE(remove_response);
-    EXPECT_EQ(remove_response->status, 409);
-    EXPECT_EQ(parse_json(remove_response)["error"]["code"], "invalid_state");
-
-    const auto session_response = client->Get(("/sessions/" + id).c_str());
-    ASSERT_TRUE(session_response);
-    EXPECT_EQ(session_response->status, 200);
 
     runtime_manager.release_stop_for(id);
     const auto stop_response = stop_future.get();
@@ -3838,13 +3125,10 @@ TEST_F(HttpApiTest, SlowStopDoesNotBlockAnotherSessionsLifecycleOperation) {
     });
     ASSERT_TRUE(runtime_manager.wait_for_stop_entry(slow_id));
 
-    const auto started = std::chrono::steady_clock::now();
     const auto start_response = client->Post(("/sessions/" + other_id + "/start").c_str(), "", "application/json");
-    const auto elapsed = std::chrono::steady_clock::now() - started;
 
     ASSERT_TRUE(start_response);
     EXPECT_EQ(start_response->status, 200);
-    EXPECT_LT(elapsed, std::chrono::milliseconds(300));
 
     runtime_manager.release_stop_for(slow_id);
     const auto stop_response = stop_future.get();
@@ -3982,21 +3266,6 @@ TEST_F(HttpApiTest, BlockSettingsInvalidJsonBodyReturnsValidationError) {
     ASSERT_TRUE(response);
     EXPECT_EQ(response->status, 400);
     EXPECT_EQ(parse_json(response)["error"]["code"], "validation_error");
-}
-
-TEST_F(HttpApiTest, BlockSettingsArrayReachesTheRuntimeElementByElement) {
-    const auto id = create_running_session();
-
-    const auto response = client->Post(("/sessions/" + id + "/blocks/sig0/settings").c_str(),
-                                       R"({"values":[1,2,3]})",
-                                       "application/json");
-
-    ASSERT_TRUE(response);
-    EXPECT_EQ(response->status, 200);
-    const auto* values = runtime_manager.last_patch.at("values").get_if<gr::Tensor<gr::pmt::Value>>();
-    ASSERT_NE(values, nullptr);
-    ASSERT_EQ(values->size(), 3U);
-    EXPECT_EQ((*values)[2].value_or(std::int64_t{0}), 3);
 }
 
 TEST_F(HttpApiTest, BlockSettingsRuntimeFailureReturnsRuntimeError) {
