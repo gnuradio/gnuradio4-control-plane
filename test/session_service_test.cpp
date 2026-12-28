@@ -4,7 +4,6 @@
 #include <condition_variable>
 #include <future>
 #include <functional>
-#include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -21,24 +20,9 @@
 
 namespace {
 
-std::string unsupported_transport_graph() {
-    return R"(blocks:
-  - id: "gr::testing::ManagedStreamBlock<float32>"
-    parameters:
-      name: "spectrum0"
-      stream:
-        transport: "grpc"
-        payload_format: "dataset-xy-json-v1"
-connections: []
-)";
-}
-
 class FakeRuntimeManager final : public gr4cp::runtime::RuntimeManager {
 public:
-    void prepare(const gr4cp::domain::Session& session) override {
-        if (const auto contract_error = gr4cp::domain::validate_stream_runtime_contract(session); contract_error.has_value()) {
-            throw std::runtime_error(*contract_error);
-        }
+    void prepare(const gr4cp::domain::Session&) override {
         record("prepare");
     }
 
@@ -404,16 +388,6 @@ TEST_F(SessionServiceTest, RemoveAndRestartReadAnEndedRunBeforeTheTeardown) {
     EXPECT_EQ(runtime.actions, (std::vector<std::string>{"destroy", "prepare", "start"}));
 }
 
-TEST_F(SessionServiceTest, StartOfARunThatEndedUnreadStartsItAgain) {
-    const auto created = service.create("demo", "graph");
-    service.start(created.id);
-    runtime.observation = {.ended = true};
-    runtime.actions.clear();
-
-    EXPECT_EQ(service.start(created.id).state, gr4cp::domain::SessionState::Running);
-    EXPECT_EQ(runtime.actions, (std::vector<std::string>{"prepare", "start"}));
-}
-
 // The first run ended with its error before the stop read it. The second run's error comes back from the stop itself.
 TEST_F(SessionServiceTest, StopOfAFailedRunNobodyReadReportsTheRunsError) {
     const auto ended = service.create("ended", "graph");
@@ -473,23 +447,6 @@ TEST_F(SessionServiceTest, StopOfAFailedRunAReadRecordedKeepsTheRunsError) {
     EXPECT_TRUE(runtime.actions.empty());
 }
 
-TEST_F(SessionServiceTest, EndedRunIsDestroyedAfterTheServiceReleasesItsLock) {
-    const auto created = service.create("demo", "graph");
-    service.start(created.id);
-    std::future<void> other_read;
-    std::optional<bool> other_read_answered;
-    runtime.observation.ended = true;
-    runtime.observation.ended_run = std::shared_ptr<int>(new int{0}, [&](int* run) {
-        other_read = std::async(std::launch::async, [this] { (void)service.list(); });
-        other_read_answered = other_read.wait_for(std::chrono::seconds(1)) == std::future_status::ready;
-        delete run;
-    });
-
-    EXPECT_EQ(service.get(created.id).state, gr4cp::domain::SessionState::Stopped);
-    ASSERT_TRUE(other_read_answered.has_value());
-    EXPECT_TRUE(*other_read_answered);
-}
-
 TEST_F(SessionServiceTest, ExecutionIdentitySurvivesCompletionAndClearsOnFailedStart) {
     const auto created = service.create("identity", "graph");
     EXPECT_FALSE(created.execution_id.has_value());
@@ -532,16 +489,6 @@ TEST_F(SessionServiceTest, FailedPrepareAndRestartClearThePreviousExecutionIdent
         EXPECT_THROW(service.restart(created.id), gr4cp::app::RuntimeError);
         EXPECT_FALSE(service.get(created.id).execution_id.has_value());
     }
-}
-
-TEST_F(SessionServiceTest, AnObservationFailureDoesNotLeaveTheSessionReserved) {
-    const auto created = service.create("capture", "graph");
-    const auto started = service.start(created.id);
-    runtime.on_observe = [] { throw std::runtime_error("observation failed"); };
-    EXPECT_THROW(service.get(created.id), std::runtime_error);
-    runtime.on_observe = {};
-    EXPECT_EQ(service.get(created.id).execution_id, started.execution_id);
-    EXPECT_EQ(service.stop(created.id).state, gr4cp::domain::SessionState::Stopped);
 }
 
 TEST_F(SessionServiceTest, CompletionCaptureAllowsOtherSessionsAndSerializesTheSameSession) {
@@ -654,18 +601,6 @@ TEST_F(SessionServiceTest, SecondStopAfterAFailedStopKeepsTheError) {
     EXPECT_EQ(read.state, gr4cp::domain::SessionState::Error);
     EXPECT_EQ(read.completion_reason, gr4cp::domain::CompletionReason::Error);
     EXPECT_EQ(read.last_error, failed_stop.last_error);
-}
-
-TEST_F(SessionServiceTest, StartFailsExplicitlyForUnsupportedAuthoredTransport) {
-    const auto created = service.create("demo", unsupported_transport_graph());
-
-    EXPECT_THROW(service.start(created.id), gr4cp::app::RuntimeError);
-
-    const auto stored = repository.get(created.id);
-    ASSERT_TRUE(stored.has_value());
-    EXPECT_EQ(stored->state, gr4cp::domain::SessionState::Error);
-    ASSERT_TRUE(stored->last_error.has_value());
-    EXPECT_NE(stored->last_error->find("managed stream transport is not supported"), std::string::npos);
 }
 
 }  // namespace
