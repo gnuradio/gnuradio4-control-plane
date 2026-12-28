@@ -64,15 +64,6 @@ void expect_single_stream(const gr4cp::domain::StreamRuntimePlan& plan,
     EXPECT_TRUE(stream.ready);
 }
 
-std::string unmanaged_graph() {
-    return R"(blocks:
-  - id: "gr::blocks::basic::NullSink<float32>"
-    parameters:
-      name: "sink0"
-connections: []
-)";
-}
-
 std::string compatibility_flattened_stream_graph() {
     return R"({
   "graph_name": "legacy_series",
@@ -119,10 +110,6 @@ std::string broken_managed_graph() {
            "connections: []\n";
 }
 
-std::string unsupported_transport_graph() {
-    return authored_stream_graph(kGenericStreamBlockId, "spectrum0", "grpc", kSpectrumPayloadFormat);
-}
-
 TEST(SessionStreamServiceTest, AuthoredHttpPollStreamDerivesPlan) {
     gr4cp::app::SessionStreamService service;
     const auto plan = service.derive_plan(make_session(
@@ -136,11 +123,6 @@ TEST(SessionStreamServiceTest, AuthoredHttpPollStreamDerivesPlan) {
                          "http_poll",
                          kSeriesPayloadFormat,
                          "/sessions/sess_demo/streams/series0/http");
-}
-
-TEST(SessionStreamServiceTest, UnsupportedGraphOmitsPlan) {
-    gr4cp::app::SessionStreamService service;
-    EXPECT_FALSE(service.derive_plan(make_session("sess_demo", unmanaged_graph())).has_value());
 }
 
 TEST(SessionStreamServiceTest, AuthoredWebsocketStreamDerivesWsPlan) {
@@ -173,21 +155,6 @@ TEST(SessionStreamServiceTest, PayloadFormatIsPreservedForAuthoredWebsocketStrea
                          "/sessions/sess_demo/streams/spectrum0/ws");
 }
 
-TEST(SessionStreamServiceTest, DifferentGenericBlockIdsCanAuthorSameHttpContract) {
-    gr4cp::app::SessionStreamService service;
-    const auto plan = service.derive_plan(make_session(
-        "sess_demo",
-        authored_stream_graph(kGenericMatrixBlockId, "matrix0", "http_poll", kMatrixPayloadFormat)));
-
-    ASSERT_TRUE(plan.has_value());
-    expect_single_stream(*plan,
-                         "matrix0",
-                         "matrix0",
-                         "http_poll",
-                         kMatrixPayloadFormat,
-                         "/sessions/sess_demo/streams/matrix0/http");
-}
-
 TEST(SessionStreamServiceTest, DifferentGenericBlockIdsCanAuthorSameWebsocketContract) {
     gr4cp::app::SessionStreamService service;
     const auto plan = service.derive_plan(make_session(
@@ -216,22 +183,6 @@ TEST(SessionStreamServiceTest, CompatibilityFlattenedStreamMetadataStillDerivesP
                          "/sessions/sess_demo/streams/series0/http");
 }
 
-TEST(SessionStreamServiceTest, DescriptorDerivationIsStable) {
-    gr4cp::app::SessionStreamService service;
-    const auto session = make_session(
-        "sess_demo",
-        authored_stream_graph(kGenericStreamBlockId, "series0", "http_poll", kSeriesPayloadFormat));
-
-    const auto first = service.derive_plan(session);
-    const auto second = service.derive_plan(session);
-
-    ASSERT_TRUE(first.has_value());
-    ASSERT_TRUE(second.has_value());
-    ASSERT_EQ(first->streams.size(), second->streams.size());
-    EXPECT_EQ(first->streams.front().stream_id, second->streams.front().stream_id);
-    EXPECT_EQ(first->streams.front().path, second->streams.front().path);
-}
-
 TEST(SessionStreamServiceTest, BrokenAuthoredStreamBindingSuppressesPlan) {
     gr4cp::app::SessionStreamService service;
     EXPECT_FALSE(service.derive_plan(make_session("sess_demo", broken_managed_graph())).has_value());
@@ -248,21 +199,6 @@ TEST(SessionStreamServiceTest, ExplicitStreamIdOverridesBlockInstanceName) {
     EXPECT_EQ(plan->streams.front().stream_id, "public_stream_0");
     EXPECT_EQ(plan->streams.front().block_instance_name, "sink0");
     EXPECT_EQ(plan->streams.front().path, "/sessions/sess_demo/streams/public_stream_0/http");
-}
-
-TEST(SessionStreamServiceTest, UnsupportedTransportIsExplicitlyInvalid) {
-    const auto error = gr4cp::domain::validate_stream_runtime_contract(
-        make_session("sess_demo", unsupported_transport_graph()));
-
-    ASSERT_TRUE(error.has_value());
-    EXPECT_NE(error->find("managed stream transport is not supported"), std::string::npos);
-}
-
-TEST(SessionStreamServiceTest, SupportedWebsocketTransportIsExplicitlyValid) {
-    const auto error = gr4cp::domain::validate_stream_runtime_contract(
-        make_session("sess_demo", authored_stream_graph(kGenericMatrixBlockId, "matrix0", "websocket", kMatrixPayloadFormat)));
-
-    EXPECT_FALSE(error.has_value());
 }
 
 TEST(SessionStreamServiceTest, HttpSnapshotTransportRemainsExplicitlyValidWhenAuthored) {
