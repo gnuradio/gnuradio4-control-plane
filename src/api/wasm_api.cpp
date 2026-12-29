@@ -267,6 +267,9 @@ WasmResponse WasmApi::dispatch(const std::string& method, const std::string& tar
     const auto path = query_start == std::string::npos ? target : target.substr(0, query_start);
 
     try {
+        // Refuses a malformed escape on every path, as the HTTP server does. The session routes match no percent sign, so a
+        // check after the match would miss it.
+        (void)decode_percent_encoded(path);
         const QueryParams params(query_start == std::string::npos ? std::string_view{}
                                                                   : std::string_view(target).substr(query_start + 1));
         std::smatch matches;

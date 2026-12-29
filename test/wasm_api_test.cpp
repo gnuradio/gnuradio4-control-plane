@@ -268,6 +268,13 @@ TEST_F(WasmApiTest, NameInAPathIsDecodedOnceOnEveryRoute) {
             EXPECT_TRUE(message.ends_with(std::string(": ") + name)) << sent << ": " << message;
         }
     }
+
+    for (const std::string target : {"/blocks/%zz", "/sessions/%zz"}) {
+        const auto served = client.Get(target);
+        ASSERT_TRUE(served) << target;
+        EXPECT_EQ(served->status, 400) << served->body;
+        EXPECT_EQ(api.dispatch("GET", target, "").status, 400) << target;
+    }
 }
 
 }  // namespace
