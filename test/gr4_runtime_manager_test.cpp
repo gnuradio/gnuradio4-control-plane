@@ -1028,7 +1028,7 @@ connections:
 }
 
 // The binding reaches the block through the load's overrides: the endpoint the block holds is the one the stream route
-// serves.
+// serves. The other route of the stream and an unknown stream id are refused as not found.
 TEST_F(Gr4RuntimeManagerTest, StreamBindingReachesTheBlockThroughItsSettings) {
     gr4cp::test::register_test_blocks();
     auto session = make_session("runtime_stream_binding", R"(blocks:
@@ -1054,6 +1054,8 @@ connections:
     ASSERT_TRUE(settings.contains("endpoint"));
     EXPECT_EQ(settings.at("endpoint").value_or(std::string()), route.internal.endpoint);
     EXPECT_EQ(settings.at("transport").value_or(std::string()), "websocket");
+    EXPECT_THROW((void)runtime_.fetch_http_stream(session, "stream0"), gr4cp::runtime::StreamNotFoundError);
+    EXPECT_THROW((void)runtime_.resolve_websocket_stream(session, "missing"), gr4cp::runtime::StreamNotFoundError);
 
     runtime_.stop(session);
     runtime_.destroy(session);

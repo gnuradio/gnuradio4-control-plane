@@ -147,6 +147,10 @@ domain::Session SessionService::start(const std::string& id) {
         const auto message = runtime_message("start", id, error);
         record_failure(std::move(session), message, std::nullopt);
         throw StartSettingsError(message);
+    } catch (const runtime::GraphRefusedError& error) {
+        const auto message = runtime_message("start", id, error);
+        record_failure(std::move(session), message, std::nullopt);
+        throw GraphRefusedError(message);
     } catch (const std::exception& error) {
         record_runtime_failure(std::move(session), runtime_message("start", id, error), std::nullopt);
     } catch (...) {
@@ -245,6 +249,10 @@ domain::Session SessionService::restart(const std::string& id) {
         const auto message = runtime_message("restart", id, error);
         record_failure(std::move(session), message, std::nullopt);
         throw StartSettingsError(message);
+    } catch (const runtime::GraphRefusedError& error) {
+        const auto message = runtime_message("restart", id, error);
+        record_failure(std::move(session), message, std::nullopt);
+        throw GraphRefusedError(message);
     } catch (const std::exception& error) {
         record_runtime_failure(std::move(session), runtime_message("restart", id, error), std::nullopt);
     } catch (...) {
@@ -298,7 +306,7 @@ void SessionService::remove(const std::string& id) {
     {
         std::lock_guard lock(mutex_);
         if (!repository_.remove(id)) {
-            throw NotFoundError("session not found: " + id);
+            throw NotFoundError("session_not_found", "session not found: " + id);
         }
         erase_phase_locked(id);
     }
@@ -333,6 +341,8 @@ runtime::HttpStreamResponse SessionService::fetch_http_stream(const std::string&
             return runtime_manager_.fetch_http_stream(*session, stream_id);
         } catch (const runtime::SessionNotRunningError& error) {
             throw InvalidStateError(error.what());
+        } catch (const runtime::StreamNotFoundError& error) {
+            throw NotFoundError("stream_not_found", error.what());
         } catch (const std::exception& error) {
             if (attempt + 1 == kTransientFetchRetries || !is_transient_http_stream_connect_error(error)) {
                 throw RuntimeError(runtime_message("stream fetch", id, error));
@@ -356,6 +366,8 @@ runtime::WebSocketStreamRoute SessionService::resolve_websocket_stream(const std
         return runtime_manager_.resolve_websocket_stream(*session, stream_id);
     } catch (const runtime::SessionNotRunningError& error) {
         throw InvalidStateError(error.what());
+    } catch (const runtime::StreamNotFoundError& error) {
+        throw NotFoundError("stream_not_found", error.what());
     } catch (const std::exception& error) {
         throw RuntimeError(runtime_message("websocket route", id, error));
     } catch (...) {
@@ -430,7 +442,7 @@ domain::Session SessionService::observe_locked(domain::Session session, std::vec
 domain::Session SessionService::load_or_throw(const std::string& id) {
     auto session = repository_.get(id);
     if (!session.has_value()) {
-        throw NotFoundError("session not found: " + id);
+        throw NotFoundError("session_not_found", "session not found: " + id);
     }
     return *session;
 }

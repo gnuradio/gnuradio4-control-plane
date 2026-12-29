@@ -13,10 +13,14 @@
   - `POST /sessions/{id}/restart`
   - `POST /sessions/{id}/blocks/{unique_name}/settings`
   - `GET /sessions/{id}/blocks/{unique_name}/settings`
+  - `GET /sessions/{id}/streams/{stream}/http`
+  - `GET /sessions/{id}/streams/{stream}/ws`
   - `GET /blocks`
   - `GET /blocks/{id}`
+  - `GET /schedulers`
+  - `GET /schedulers/{id}`
 - No other product endpoints are allowed beyond temporary bootstrap `GET /healthz`.
-- Current scope allows exactly those 11 product endpoints plus temporary `GET /healthz`, and nothing else.
+- Current scope allows exactly those 15 product endpoints plus temporary `GET /healthz`, and nothing else.
 - No platform features: no multi-tenant control plane, no orchestration layer, no observability surface, no diagnostics stream, or history APIs. There is no public plugin management surface.
 
 ## Architecture Rules

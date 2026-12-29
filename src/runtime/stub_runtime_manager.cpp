@@ -16,7 +16,7 @@ void StubRuntimeManager::prepare(const domain::Session& session) {
     log_action("prepare", session);
     release_streams(session.id);
     if (const auto contract_error = domain::validate_stream_runtime_contract(session); contract_error.has_value()) {
-        throw std::runtime_error(*contract_error);
+        throw GraphRefusedError(*contract_error);
     }
     if (auto plan = domain::derive_stream_runtime_plan(session); plan.has_value()) {
         auto& bindings = stream_bindings_[session.id];
@@ -65,7 +65,7 @@ std::optional<domain::StreamRuntimePlan> StubRuntimeManager::active_stream_plan(
 HttpStreamResponse StubRuntimeManager::fetch_http_stream(const domain::Session& session, const std::string& stream_id) {
     const auto it = stream_bindings_.find(session.id);
     if (it == stream_bindings_.end()) {
-        throw std::runtime_error("session stream resources are not available");
+        throw StreamNotFoundError("session stream resources are not available");
     }
     for (const auto& binding : it->second) {
         if (binding.plan.stream_id == stream_id && binding.plan.transport != "websocket") {
@@ -76,20 +76,20 @@ HttpStreamResponse StubRuntimeManager::fetch_http_stream(const domain::Session& 
             };
         }
     }
-    throw std::runtime_error("stream not found in active session resources: " + stream_id);
+    throw StreamNotFoundError("stream not found in active session resources: " + stream_id);
 }
 
 WebSocketStreamRoute StubRuntimeManager::resolve_websocket_stream(const domain::Session& session, const std::string& stream_id) {
     const auto it = stream_bindings_.find(session.id);
     if (it == stream_bindings_.end()) {
-        throw std::runtime_error("session stream resources are not available");
+        throw StreamNotFoundError("session stream resources are not available");
     }
     for (const auto& binding : it->second) {
         if (binding.plan.stream_id == stream_id && binding.plan.transport == "websocket") {
             return WebSocketStreamRoute{.internal = binding.internal};
         }
     }
-    throw std::runtime_error("stream not found in active session resources: " + stream_id);
+    throw StreamNotFoundError("stream not found in active session resources: " + stream_id);
 }
 
 void StubRuntimeManager::set_block_settings(const domain::Session& session,

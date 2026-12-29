@@ -15,9 +15,16 @@
 
 namespace gr4cp::app {
 
+// A session, a block, a scheduler or a stream does not exist. `code` is the error code of the answer, a string literal
+// such as "session_not_found".
 class NotFoundError : public std::runtime_error {
 public:
-    using std::runtime_error::runtime_error;
+    NotFoundError(const char* code, const std::string& message) : std::runtime_error(message), code_(code) {}
+
+    const char* code() const noexcept { return code_; }
+
+private:
+    const char* code_;
 };
 
 class ValidationError : public std::runtime_error {
@@ -38,6 +45,13 @@ public:
 // A start or a restart stopped on the graph's settings: core refused them as it built the graph or as the graph
 // started.
 class StartSettingsError : public RuntimeError {
+public:
+    using RuntimeError::RuntimeError;
+};
+
+// A start or a restart stopped because the graph cannot be built: its stream metadata is invalid, its document does not
+// load, a block's constructor fails, two ports cannot be connected, or no scheduler has the id the session names.
+class GraphRefusedError : public RuntimeError {
 public:
     using RuntimeError::RuntimeError;
 };

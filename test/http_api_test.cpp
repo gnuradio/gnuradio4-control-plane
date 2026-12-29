@@ -544,7 +544,7 @@ protected:
         void prepare(const gr4cp::domain::Session& session) override {
             release_streams(session.id);
             if (const auto contract_error = gr4cp::domain::validate_stream_runtime_contract(session); contract_error.has_value()) {
-                throw std::runtime_error(*contract_error);
+                throw gr4cp::runtime::GraphRefusedError(*contract_error);
             }
             const auto plan = gr4cp::domain::derive_stream_runtime_plan(session);
             if (!plan.has_value()) {
@@ -607,7 +607,7 @@ protected:
                                                              const std::string& stream_id) override {
             const auto it = stream_bindings.find(session.id);
             if (it == stream_bindings.end()) {
-                throw std::runtime_error("session stream resources are not available");
+                throw gr4cp::runtime::StreamNotFoundError("session stream resources are not available");
             }
             for (const auto& binding : it->second) {
                 if (binding.plan.stream_id != stream_id || binding.plan.transport == "websocket") {
@@ -620,21 +620,21 @@ protected:
                     .content_type = "application/json",
                 };
             }
-            throw std::runtime_error("stream not found in active session resources: " + stream_id);
+            throw gr4cp::runtime::StreamNotFoundError("stream not found in active session resources: " + stream_id);
         }
 
         gr4cp::runtime::WebSocketStreamRoute resolve_websocket_stream(const gr4cp::domain::Session& session,
                                                                       const std::string& stream_id) override {
             const auto it = stream_bindings.find(session.id);
             if (it == stream_bindings.end()) {
-                throw std::runtime_error("session stream resources are not available");
+                throw gr4cp::runtime::StreamNotFoundError("session stream resources are not available");
             }
             for (const auto& binding : it->second) {
                 if (binding.plan.stream_id == stream_id && binding.plan.transport == "websocket") {
                     return gr4cp::runtime::WebSocketStreamRoute{.internal = binding.internal};
                 }
             }
-            throw std::runtime_error("stream not found in active session resources: " + stream_id);
+            throw gr4cp::runtime::StreamNotFoundError("stream not found in active session resources: " + stream_id);
         }
 
         void set_block_settings(const gr4cp::domain::Session& session,
@@ -1481,8 +1481,9 @@ connections:
 
 // A start or a restart whose graph holds a value core refuses as it builds the graph is answered 409 with the code
 // `settings_refused` and each refused entry as core keys it: `<unique name>.<key>`, and the unique name alone for a
-// check's refusal that names no setting. The session reads the error. A graph that fails to build with no
-// refused entry, here for a type no plugin has, answers 500.
+// check's refusal that names no setting. The session reads the error. A graph with a block type no plugin has or with
+// a connection to a port the block lacks, and a session that names an unknown scheduler, answer 409 with the code
+// `graph_refused`.
 TEST_F(TestBlockHttpTest, ValueRefusedAsTheGraphIsBuiltAnswers409WithEachEntry) {
     const std::vector<std::pair<std::string, std::string>> refusals{
         {R"(blocks:
@@ -1522,12 +1523,33 @@ TEST_F(TestBlockHttpTest, ValueRefusedAsTheGraphIsBuiltAnswers409WithEachEntry) 
         }
     }
 
-    const auto id =
-        create_session_with_graph("blocks:\n  - id: \"gr4cp::test::NoSuchBlock\"\n")["id"].get<std::string>();
-    const auto unknown = client->Post("/sessions/" + id + "/start", "", "application/json");
-    ASSERT_TRUE(unknown);
-    EXPECT_EQ(unknown->status, 500) << unknown->body;
-    EXPECT_EQ(nlohmann::json::parse(unknown->body)["error"]["code"], "runtime_error") << unknown->body;
+    const std::vector<nlohmann::json> unbuildable{
+        nlohmann::json::object({{"grc", "blocks:\n  - id: \"gr4cp::test::NoSuchBlock\"\n"}}),
+        nlohmann::json::object({{"grc", "blocks:\n  - id: \"gr4cp::test::LimitedSource\"\n"},
+                                {"scheduler_id", "gr4cp::test::NoSuchScheduler"}}),
+        nlohmann::json::object({{"grc", R"(blocks:
+  - id: "gr4cp::test::LimitedSource"
+    parameters:
+      name: "lim0"
+  - id: "gr4cp::test::TerminalSettingsSink"
+    parameters:
+      name: "sink0"
+connections:
+  - ["lim0", 3, "sink0", 0]
+)"}}),
+    };
+    for (const auto& request : unbuildable) {
+        const auto created = client->Post("/sessions", request.dump(), "application/json");
+        ASSERT_TRUE(created);
+        ASSERT_EQ(created->status, 201) << created->body;
+        const auto id = nlohmann::json::parse(created->body)["id"].get<std::string>();
+        for (const auto* action : {"start", "restart"}) {
+            const auto refused = client->Post("/sessions/" + id + "/" + action, "", "application/json");
+            ASSERT_TRUE(refused);
+            EXPECT_EQ(refused->status, 409) << action << ": " << refused->body;
+            EXPECT_EQ(nlohmann::json::parse(refused->body)["error"]["code"], "graph_refused") << refused->body;
+        }
+    }
 }
 
 // A patch writes back the decimal strings a read returned, then the values one past them, which no double holds. The
@@ -2355,7 +2377,7 @@ TEST_F(HttpApiTest, GetBlockByIdNotFoundReturns404) {
     EXPECT_EQ(response->status, 404);
     expect_json_content_type(response);
     const auto body = parse_json(response);
-    EXPECT_EQ(body["error"]["code"], "not_found");
+    EXPECT_EQ(body["error"]["code"], "block_not_found");
     EXPECT_FALSE(body["error"]["message"].get<std::string>().empty());
 }
 
@@ -2507,9 +2529,9 @@ TEST_F(HttpApiTest, UnsupportedAuthoredTransportFailsExplicitlyOnStart) {
     const auto started = client->Post(("/sessions/" + id + "/start").c_str(), "", "application/json");
 
     ASSERT_TRUE(started);
-    EXPECT_EQ(started->status, 500);
+    EXPECT_EQ(started->status, 409);
     const auto error = parse_json(started);
-    EXPECT_EQ(error["error"]["code"], "runtime_error");
+    EXPECT_EQ(error["error"]["code"], "graph_refused");
     EXPECT_NE(error["error"]["message"].get<std::string>().find("managed stream transport is not supported"), std::string::npos);
 
     const auto detail = client->Get(("/sessions/" + id).c_str());
@@ -2928,9 +2950,12 @@ TEST_F(HttpApiTest, RunningUnsupportedGraphKeepsLegacyNoStreamBehavior) {
     const auto detail = client->Get(("/sessions/" + id).c_str());
     ASSERT_TRUE(detail);
     EXPECT_FALSE(parse_json(detail).contains("streams"));
-    const auto route = client->Get(("/sessions/" + id + "/streams/series0/http").c_str());
-    ASSERT_TRUE(route);
-    EXPECT_EQ(route->status, 500);
+    for (const auto* transport : {"http", "ws"}) {
+        const auto route = client->Get("/sessions/" + id + "/streams/series0/" + transport);
+        ASSERT_TRUE(route);
+        EXPECT_EQ(route->status, 404) << route->body;
+        EXPECT_EQ(parse_json(route)["error"]["code"], "stream_not_found") << route->body;
+    }
 }
 
 TEST_F(HttpApiTest, GetSessionByIdNotFoundReturns404) {
@@ -2940,7 +2965,7 @@ TEST_F(HttpApiTest, GetSessionByIdNotFoundReturns404) {
     EXPECT_EQ(response->status, 404);
     expect_json_content_type(response);
     const auto body = parse_json(response);
-    EXPECT_EQ(body["error"]["code"], "not_found");
+    EXPECT_EQ(body["error"]["code"], "session_not_found");
     EXPECT_FALSE(body["error"]["message"].get<std::string>().empty());
 }
 
@@ -3181,7 +3206,7 @@ TEST_F(HttpApiTest, DeleteSessionNotFoundReturns404) {
     EXPECT_EQ(response->status, 404);
     expect_json_content_type(response);
     const auto body = parse_json(response);
-    EXPECT_EQ(body["error"]["code"], "not_found");
+    EXPECT_EQ(body["error"]["code"], "session_not_found");
     EXPECT_FALSE(body["error"]["message"].get<std::string>().empty());
 }
 
@@ -3250,7 +3275,7 @@ TEST_F(HttpApiTest, BlockSettingsUnknownSessionReturnsNotFound) {
 
     ASSERT_TRUE(response);
     EXPECT_EQ(response->status, 404);
-    EXPECT_EQ(parse_json(response)["error"]["code"], "not_found");
+    EXPECT_EQ(parse_json(response)["error"]["code"], "session_not_found");
 }
 
 TEST_F(HttpApiTest, BlockSettingsUnknownBlockReturnsNotFound) {
@@ -3264,7 +3289,7 @@ TEST_F(HttpApiTest, BlockSettingsUnknownBlockReturnsNotFound) {
 
     ASSERT_TRUE(response);
     EXPECT_EQ(response->status, 404);
-    EXPECT_EQ(parse_json(response)["error"]["code"], "not_found");
+    EXPECT_EQ(parse_json(response)["error"]["code"], "block_not_found");
 }
 
 TEST_F(HttpApiTest, BlockSettingsInvalidJsonBodyReturnsValidationError) {

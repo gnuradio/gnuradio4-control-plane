@@ -20,7 +20,7 @@ domain::SchedulerDescriptor SchedulerCatalogService::get(const std::string& id) 
     const auto& catalog = cached_catalog();
     const auto it = catalog.exact_schedulers.find(id);
     if (it == catalog.exact_schedulers.end()) {
-        throw NotFoundError("scheduler not found: " + id);
+        throw NotFoundError("scheduler_not_found", "scheduler not found: " + id);
     }
     return it->second;
 }

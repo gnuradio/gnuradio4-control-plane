@@ -34,6 +34,19 @@ public:
     using std::runtime_error::runtime_error;
 };
 
+// The session's graph cannot be built: its stream metadata is invalid, its document does not load, a block's constructor
+// fails, two ports cannot be connected, or no scheduler has the id the session names. No run is left.
+class GraphRefusedError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+// The session's run has no stream with the requested id on the requested route.
+class StreamNotFoundError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
 // The changes in a session's run since the previous observe() call.
 struct RunObservation {
     std::optional<std::string> last_error;  // the text of the last error a block reported
