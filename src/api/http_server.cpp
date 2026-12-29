@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <cctype>
+#include <charconv>
 #include <condition_variable>
 #include <cstdlib>
 #include <iostream>
@@ -149,15 +150,20 @@ std::optional<std::string> get_optional_scheduler_id(const Json& body) {
     return scheduler_id;
 }
 
+// Decodes percent escapes and `+`. Throws ValidationError when the two characters after a `%` are not hexadecimal digits.
+// A `%` with fewer than two characters after it stands for itself.
 std::string decode_percent_encoded(std::string_view value) {
     std::string decoded;
     decoded.reserve(value.size());
     for (std::size_t index = 0; index < value.size(); ++index) {
         const char ch = value[index];
         if (ch == '%' && index + 2 < value.size()) {
-            const auto hex = value.substr(index + 1, 2);
-            const auto byte = static_cast<char>(std::stoi(std::string(hex), nullptr, 16));
-            decoded.push_back(byte);
+            const auto* const hex = value.data() + index + 1;
+            unsigned byte = 0;
+            if (std::from_chars(hex, hex + 2, byte, 16).ptr != hex + 2) {
+                throw app::ValidationError("the request holds a malformed percent escape");
+            }
+            decoded.push_back(static_cast<char>(byte));
             index += 2;
         } else if (ch == '+') {
             decoded.push_back(' ');
@@ -936,7 +942,15 @@ private:
             return;
         }
 
-        const auto websocket_route = websocket::is_upgrade(request) ? parse_websocket_stream_target(request.target()) : std::nullopt;
+        std::optional<std::pair<std::string, std::string>> websocket_route;
+        try {
+            if (websocket::is_upgrade(request)) {
+                websocket_route = parse_websocket_stream_target(request.target());
+            }
+        } catch (...) {
+            write_json_error(socket, request.version(), current_error_details());
+            return;
+        }
         if (websocket_route.has_value()) {
             handle_websocket_upgrade(std::move(socket), std::move(request), websocket_route->first, websocket_route->second);
             return;
