@@ -143,8 +143,10 @@ The production catalog source is GNU Radio 4:
 
 - load plugins once at startup through one GNU Radio 4 plugin loader, from `GNURADIO4_PLUGIN_DIRECTORIES` and then the installation's plugin directory; a shared object in a searched directory that loads, has no plugin entry point and registers nothing is passed over, and any other shared object that fails to load stops startup with a line that names the directory and the file
 - enumerate registered block types
-- instantiate block models for reflection
-- translate reflected metadata into stable `BlockDescriptor` values
+- read the shared settings declarations and port schema for each registered type
+- translate these declarations into stable `BlockDescriptor` values without invoking a block factory
+
+Only the explicit C++ call `observeDefaultInstance(id)` constructs a block to inspect held settings and actual ports. Neither HTTP catalog endpoint calls it.
 
 If GNU Radio 4 plugin loading, registry enumeration, or reflection cannot initialize, server startup must fail. The production server must not fall back to static placeholder catalog data.
 
@@ -201,7 +203,7 @@ Authored stream metadata may be expressed in either of these forms:
 - preferred nested metadata under `parameters.stream`
 - compatibility flattened fields such as `stream_id`, `transport`, and `payload_format`
 
-The graph loader refuses a parameter the block does not declare. Before the graph loads, the nested `stream` map, and the flat `stream_id` and `payload_format` of a block that gets a binding, move under the block's `meta_information`. The binding's `endpoint` and `transport` reach the block as load overrides.
+The graph loader refuses a parameter the block does not declare. Before the graph loads, the nested `stream` map, and the flat `stream_id` and `payload_format` of a block that gets a binding, stay in the session plan and are removed from the runtime copy. The binding's `endpoint` and `transport` reach the block as load overrides.
 
 Runtime stream descriptors are serialized in session responses under `streams` only when the session is running and the runtime has active stream bindings. Each descriptor contains:
 

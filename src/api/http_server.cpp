@@ -1,5 +1,6 @@
 #include "gr4cp/api/http_server.hpp"
 
+#include "../catalog/block_catalog_json.hpp"
 #include "session_json.hpp"
 
 #include <atomic>
@@ -40,111 +41,6 @@ namespace beast = boost::beast;
 namespace http = beast::http;
 namespace websocket = beast::websocket;
 using tcp = asio::ip::tcp;
-
-Json block_parameter_default_to_json(const domain::BlockParameterDefault& value) {
-    return std::visit([](const auto& item) -> Json { return item; }, value);
-}
-
-Json block_port_to_json(const domain::BlockPortDescriptor& port) {
-    auto body = Json{
-        {"name", port.name},
-        {"type", port.type},
-        {"cardinality_kind", port.cardinality_kind == domain::BlockPortCardinalityKind::Dynamic ? "dynamic" : "fixed"},
-    };
-
-    if (port.current_port_count.has_value()) {
-        body["current_port_count"] = *port.current_port_count;
-    }
-    if (port.render_port_count.has_value()) {
-        body["render_port_count"] = *port.render_port_count;
-    }
-    if (port.min_port_count.has_value()) {
-        body["min_port_count"] = *port.min_port_count;
-    }
-    if (port.max_port_count.has_value()) {
-        body["max_port_count"] = *port.max_port_count;
-    }
-    if (port.size_parameter.has_value()) {
-        body["size_parameter"] = *port.size_parameter;
-    }
-    if (port.handle_name_template.has_value()) {
-        body["handle_name_template"] = *port.handle_name_template;
-    }
-
-    return body;
-}
-
-Json block_parameter_to_json(const domain::BlockParameterDescriptor& parameter) {
-    auto body = Json{
-        {"name", parameter.name},
-        {"type", parameter.type},
-        {"required", parameter.required},
-        {"default", block_parameter_default_to_json(parameter.default_value)},
-        {"summary", parameter.summary},
-    };
-
-    if (parameter.runtime_mutability.has_value()) {
-        body["runtime_mutability"] = *parameter.runtime_mutability;
-    }
-    if (parameter.value_kind.has_value()) {
-        body["value_kind"] = *parameter.value_kind;
-    }
-    if (parameter.enum_choices.has_value()) {
-        body["enum_choices"] = *parameter.enum_choices;
-    }
-    if (parameter.enum_type.has_value()) {
-        body["enum_type"] = *parameter.enum_type;
-    }
-    if (!parameter.enum_labels.empty()) {
-        body["enum_labels"] = parameter.enum_labels;
-    }
-    if (parameter.enum_source.has_value()) {
-        body["enum_source"] = *parameter.enum_source;
-    }
-    if (parameter.ui_hint.has_value()) {
-        body["ui_hint"] = *parameter.ui_hint;
-    }
-    if (parameter.allow_custom_value.has_value()) {
-        body["allow_custom_value"] = *parameter.allow_custom_value;
-    }
-
-    return body;
-}
-
-Json block_to_json(const domain::BlockDescriptor& block) {
-    auto inputs = Json::array();
-    for (const auto& input : block.inputs) {
-        inputs.push_back(block_port_to_json(input));
-    }
-
-    auto outputs = Json::array();
-    for (const auto& output : block.outputs) {
-        outputs.push_back(block_port_to_json(output));
-    }
-
-    auto parameters = Json::array();
-    for (const auto& parameter : block.parameters) {
-        parameters.push_back(block_parameter_to_json(parameter));
-    }
-
-    return Json{
-        {"id", block.id},
-        {"name", block.name},
-        {"category", block.category},
-        {"summary", block.summary},
-        {"inputs", std::move(inputs)},
-        {"outputs", std::move(outputs)},
-        {"parameters", std::move(parameters)},
-    };
-}
-
-Json blocks_to_json(const std::vector<domain::BlockDescriptor>& blocks) {
-    auto body = Json::array();
-    for (const auto& block : blocks) {
-        body.push_back(block_to_json(block));
-    }
-    return body;
-}
 
 Json scheduler_to_json(const domain::SchedulerDescriptor& scheduler) {
     return Json{{"id", scheduler.id}};
@@ -351,7 +247,7 @@ void register_routes(httplib::Server& server,
 
     server.Get("/blocks", [&block_catalog_service](const httplib::Request&, httplib::Response& response) {
         execute(response, [&]() {
-            set_json_response(response, blocks_to_json(block_catalog_service.list()));
+            set_json_response(response, catalog::blocks_to_json(block_catalog_service.list()));
         });
     });
 
@@ -359,7 +255,7 @@ void register_routes(httplib::Server& server,
                [&block_catalog_service](const httplib::Request& request, httplib::Response& response) {
                    execute(response, [&]() {
                        set_json_response(response,
-                                         block_to_json(block_catalog_service.get(
+                                         catalog::block_to_json(block_catalog_service.get(
                                              decode_percent_encoded(request.matches[1].str()))));
                    });
                });
