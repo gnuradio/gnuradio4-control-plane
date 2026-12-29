@@ -23,10 +23,17 @@ struct BlockPortDescriptor {
     std::string name;
     std::string type;
     BlockPortCardinalityKind cardinality_kind{BlockPortCardinalityKind::Fixed};
-    std::optional<int> fixed_extent;  // Fixed collections, including lengths zero and one.
-    std::optional<int> current_port_count;
+    std::optional<int> schema_version;
+    std::optional<std::string> collection_kind;  // single, fixed or dynamic
+    std::optional<int> fixed_extent;
+    std::optional<std::string> port_kind;  // stream or message
+    std::optional<bool> is_optional;
+    std::optional<bool> is_synchronous;
+    std::optional<int> current_port_count;   // observed only
+    std::optional<int> expected_port_count;  // derived from a declared setting default
     std::optional<int> min_port_count;
     std::optional<int> max_port_count;
+    std::optional<std::string> count_source;  // setting, snapshot or unknown for collections
     std::optional<std::string> size_parameter;
 
     bool operator==(const BlockPortDescriptor&) const = default;
