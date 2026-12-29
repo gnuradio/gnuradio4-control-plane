@@ -6,6 +6,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 
 #include <gtest/gtest.h>
 #include <httplib.h>
@@ -259,6 +260,54 @@ TEST_F(WasmApiTest, StartThatStopsOnASettingAnswers409WithTheKey) {
         const auto session = Json::parse(read.body);
         EXPECT_EQ(session.at("state"), "error") << read.body;
         EXPECT_EQ(session.at("last_error"), message) << read.body;
+    }
+}
+
+// A name in a path is decoded once by the HTTP server, on a WebSocket upgrade and by the WebAssembly dispatcher: `%2B`
+// and `+` name a plus sign, and `%25zz` names `%zz`.
+TEST_F(WasmApiTest, NameInAPathIsDecodedOnceOnEveryRoute) {
+    const auto port = http_server.bind_to_any_port("127.0.0.1");
+    ASSERT_GT(port, 0);
+    http_thread = std::jthread([this]() { http_server.listen_after_bind(); });
+    httplib::Client client("127.0.0.1", port);
+    const httplib::Headers upgrade{{"Connection", "Upgrade"},
+                                   {"Upgrade", "websocket"},
+                                   {"Sec-WebSocket-Version", "13"},
+                                   {"Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="}};
+
+    const auto created = api.dispatch("POST", "/sessions", Json{{"grc", R"(blocks:
+  - id: "sink"
+    parameters:
+      name: "sink0"
+      stream:
+        id: "a+b"
+        transport: "http_poll"
+        payload_format: "series"
+)"}}.dump());
+    ASSERT_EQ(created.status, 201) << created.body;
+    const auto path = "/sessions/" + Json::parse(created.body).at("id").get<std::string>();
+    ASSERT_EQ(api.dispatch("POST", path + "/start", "").status, 200);
+
+    const auto found = client.Get(path + "/streams/a%2Bb/http");
+    ASSERT_TRUE(found);
+    EXPECT_EQ(found->status, 200) << found->body;
+    EXPECT_EQ(api.dispatch("GET", path + "/streams/a%2Bb/http", "").status, 200);
+
+    // No WebSocket stream has these names, and each answer ends in the name the route looked up.
+    for (const auto& [sent, name] : {std::pair{"a%2Bb", "a+b"}, std::pair{"a+b", "a+b"}, std::pair{"x%25zz", "x%zz"}}) {
+        const auto target = path + "/streams/" + sent + "/ws";
+        const auto plain = client.Get(target);
+        const auto upgraded = client.Get(target, upgrade);
+        ASSERT_TRUE(plain) << sent;
+        ASSERT_TRUE(upgraded) << sent;
+        const auto dispatched = api.dispatch("GET", target, "");
+        for (const auto& [status, body] : {std::pair{plain->status, plain->body},
+                                           std::pair{upgraded->status, upgraded->body},
+                                           std::pair{dispatched.status, dispatched.body}}) {
+            EXPECT_EQ(status, 404) << sent << ": " << body;
+            const auto message = Json::parse(body).at("error").at("message").get<std::string>();
+            EXPECT_TRUE(message.ends_with(std::string(": ") + name)) << sent << ": " << message;
+        }
     }
 }
 

@@ -150,23 +150,21 @@ std::optional<std::string> get_optional_scheduler_id(const Json& body) {
     return scheduler_id;
 }
 
-// Decodes percent escapes and `+`. Throws ValidationError when the two characters after a `%` are not hexadecimal digits.
-// A `%` with fewer than two characters after it stands for itself.
+// Decodes the percent escapes of a path. Throws ValidationError when the two characters after a `%` are not hexadecimal
+// digits. A `%` with fewer than two characters before the next slash or the end stands for itself.
 std::string decode_percent_encoded(std::string_view value) {
     std::string decoded;
     decoded.reserve(value.size());
     for (std::size_t index = 0; index < value.size(); ++index) {
         const char ch = value[index];
-        if (ch == '%' && index + 2 < value.size()) {
-            const auto* const hex = value.data() + index + 1;
+        const auto hex = value.substr(index + 1, 2);
+        if (ch == '%' && hex.size() == 2 && hex.find('/') == std::string_view::npos) {
             unsigned byte = 0;
-            if (std::from_chars(hex, hex + 2, byte, 16).ptr != hex + 2) {
+            if (std::from_chars(hex.data(), hex.data() + 2, byte, 16).ptr != hex.data() + 2) {
                 throw app::ValidationError("the request holds a malformed percent escape");
             }
             decoded.push_back(static_cast<char>(byte));
             index += 2;
-        } else if (ch == '+') {
-            decoded.push_back(' ');
         } else {
             decoded.push_back(ch);
         }
@@ -265,8 +263,7 @@ void register_routes(httplib::Server& server,
                [&block_catalog_service](const httplib::Request& request, httplib::Response& response) {
                    execute(response, [&]() {
                        set_json_response(response,
-                                         catalog::block_to_json(block_catalog_service.get(
-                                             decode_percent_encoded(request.matches[1].str()))));
+                                          catalog::block_to_json(block_catalog_service.get(request.matches[1].str())));
                    });
                });
 
@@ -280,8 +277,7 @@ void register_routes(httplib::Server& server,
                [&scheduler_catalog_service](const httplib::Request& request, httplib::Response& response) {
                    execute(response, [&]() {
                        set_json_response(response,
-                                         scheduler_to_json(scheduler_catalog_service.get(
-                                             decode_percent_encoded(request.matches[1].str()))));
+                                         scheduler_to_json(scheduler_catalog_service.get(request.matches[1].str())));
                    });
                });
 
@@ -306,8 +302,7 @@ void register_routes(httplib::Server& server,
                    execute(response, [&]() {
                        set_http_stream_response(
                            response,
-                           session_service.fetch_http_stream(request.matches[1].str(),
-                                                             decode_percent_encoded(request.matches[2].str())));
+                           session_service.fetch_http_stream(request.matches[1].str(), request.matches[2].str()));
                    });
                });
 
@@ -315,7 +310,7 @@ void register_routes(httplib::Server& server,
                [&session_service](const httplib::Request& request, httplib::Response& response) {
                    execute(response, [&]() {
                        (void)session_service.resolve_websocket_stream(request.matches[1].str(),
-                                                                     decode_percent_encoded(request.matches[2].str()));
+                                                                     request.matches[2].str());
                        if (!is_websocket_upgrade_request(request)) {
                            response.status = 426;
                            response.set_header("Upgrade", "websocket");
@@ -374,7 +369,7 @@ void register_routes(httplib::Server& server,
                 [&block_settings_service](const httplib::Request& request, httplib::Response& response) {
                     execute(response, [&]() {
                         const auto session_id = request.matches[1].str();
-                        const auto block_unique_name = decode_percent_encoded(request.matches[2].str());
+                        const auto block_unique_name = request.matches[2].str();
                         const auto result = block_settings_service.update(
                             session_id,
                             block_unique_name,
@@ -388,7 +383,7 @@ void register_routes(httplib::Server& server,
                [&block_settings_service](const httplib::Request& request, httplib::Response& response) {
                    execute(response, [&]() {
                        const auto session_id = request.matches[1].str();
-                       const auto block_unique_name = decode_percent_encoded(request.matches[2].str());
+                       const auto block_unique_name = request.matches[2].str();
                        set_json_response(response,
                                          Json{{"settings", block_settings_service.get(session_id, block_unique_name)}});
                    });
@@ -944,8 +939,11 @@ private:
 
         std::optional<std::pair<std::string, std::string>> websocket_route;
         try {
+            // The internal server decodes the path and passes a malformed escape as it stands, so the check is here.
+            const std::string_view target = request.target();
+            (void)decode_percent_encoded(target.substr(0, target.find('?')));
             if (websocket::is_upgrade(request)) {
-                websocket_route = parse_websocket_stream_target(request.target());
+                websocket_route = parse_websocket_stream_target(target);
             }
         } catch (...) {
             write_json_error(socket, request.version(), current_error_details());
