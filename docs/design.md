@@ -173,7 +173,7 @@ Rules:
 - an update needs a running session; stopped or errored sessions, and a run that is ending by itself, return conflict errors
 - a read of a session whose run has ended, by itself or by a stop, answers with the settings the run left; the runtime copies the final settings after the workers and stop hooks finish, then releases the block handles; the copy runs outside the service lock, has no byte cap and lasts until the next prepare or delete. A failed start or restart clears the execution ID, since the previous run’s values may have been discarded. A capture failure is reported on reads of the affected block
 - a read of a session that has not run, or whose run is stopping, returns a conflict error
-- a name that more than one block carries returns a block-not-found error with the candidates
+- a name that more than one block carries returns a block-name-ambiguous error, answered 400, with the candidates
 - stored GRC content is not inspected to fabricate values
 
 `POST /settings` stages the JSON object's values on the block, which applies them at its next work call. `applied_via` names the mode:
@@ -236,7 +236,7 @@ Do not introduce public stream, websocket, SSE, diagnostics, or history surfaces
 
 ## Error Handling
 
-Application services raise typed errors for validation, not-found, invalid-state, runtime, start-settings, graph-refused, catalog, and scheduler-catalog failures. The HTTP layer maps those errors into stable JSON error responses. A not-found error carries the error code of its kind: a session, a block, a scheduler or a stream. The README lists every status and code.
+Application services raise typed errors for validation, block-name-ambiguous, not-found, invalid-state, runtime, start-settings, graph-refused, catalog, and scheduler-catalog failures. The HTTP layer maps those errors into stable JSON error responses. A not-found error carries the error code of its kind: a session, a block, a scheduler or a stream. The README lists every status and code.
 
 Route handlers should not inspect exception internals beyond this mapping. Application services should provide messages that are useful to operators while preserving the narrow API contract.
 

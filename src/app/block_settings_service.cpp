@@ -26,6 +26,8 @@ BlockSettingsUpdateResult BlockSettingsService::update(const std::string& sessio
         runtime_manager_.set_block_settings(session, block_unique_name, property_map, mode);
     } catch (const runtime::BlockNotFoundError& error) {
         throw NotFoundError("block_not_found", error.what());
+    } catch (const runtime::BlockNameAmbiguousError& error) {
+        throw BlockNameAmbiguousError(error.what());
     } catch (const runtime::SessionNotRunningError& error) {
         throw InvalidStateError(error.what());
     } catch (const runtime::SettingsRefusedError& error) {
@@ -50,6 +52,8 @@ BlockSettingsService::Json BlockSettingsService::get(const std::string& session_
         return runtime::property_map_to_json(runtime_manager_.get_block_settings(session, block_unique_name));
     } catch (const runtime::BlockNotFoundError& error) {
         throw NotFoundError("block_not_found", error.what());
+    } catch (const runtime::BlockNameAmbiguousError& error) {
+        throw BlockNameAmbiguousError(error.what());
     } catch (const runtime::SessionNotRunningError& error) {
         throw InvalidStateError(error.what());
     } catch (const std::exception& error) {

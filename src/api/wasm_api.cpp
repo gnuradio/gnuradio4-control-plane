@@ -165,6 +165,8 @@ WasmResponse current_error_response() {
         throw;
     } catch (const app::ValidationError& error) {
         return error_response(400, "validation_error", error.what());
+    } catch (const app::BlockNameAmbiguousError& error) {
+        return error_response(400, "block_name_ambiguous", error.what());
     } catch (const app::NotFoundError& error) {
         return error_response(404, error.code(), error.what());
     } catch (const app::InvalidStateError& error) {

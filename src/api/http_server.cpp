@@ -179,6 +179,8 @@ ErrorDetails current_error_details() {
         throw;
     } catch (const app::ValidationError& error) {
         return {400, "validation_error", error.what()};
+    } catch (const app::BlockNameAmbiguousError& error) {
+        return {400, "block_name_ambiguous", error.what()};
     } catch (const app::NotFoundError& error) {
         return {404, error.code(), error.what()};
     } catch (const app::InvalidStateError& error) {

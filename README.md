@@ -182,8 +182,9 @@ The status and the code name the cause. Clients branch on these two. The message
 | Status | Code | Cause |
 |---|---|---|
 | 400 | `validation_error` | The request is malformed, or a settings update holds a value or a name the block refuses |
+| 400 | `block_name_ambiguous` | More than one block of the session has the name; the message lists them |
 | 404 | `session_not_found` | No session has the id |
-| 404 | `block_not_found` | The catalog has no block type with the id, or not exactly one block of the session has the name |
+| 404 | `block_not_found` | The catalog has no block type with the id, or no block of the session has the name |
 | 404 | `scheduler_not_found` | No scheduler has the id |
 | 404 | `stream_not_found` | The running session has no stream with the id on that route |
 | 404 | `not_found` | WebAssembly module only: no route matches the method and the path |
