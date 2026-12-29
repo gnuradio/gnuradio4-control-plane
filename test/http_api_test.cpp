@@ -1694,8 +1694,10 @@ connections:
         << started->body;
 }
 
-// Produces zeros until the run stops, and holds `level`. Its start fails a level above 1, as a device limited to 1 would.
+// Produces zeros until the run stops, and holds `level`. Its start fails a level above `ceiling`, as a device would.
 struct LevelCappedAtStartSource : gr::Block<LevelCappedAtStartSource> {
+    static inline std::atomic<float> ceiling{1.0F};
+
     gr::PortOut<float> out;
 
     struct Settings {
@@ -1709,8 +1711,8 @@ struct LevelCappedAtStartSource : gr::Block<LevelCappedAtStartSource> {
     explicit LevelCappedAtStartSource(gr::property_map init = {}) : gr::Block<LevelCappedAtStartSource>(std::move(init)) {}
 
     void start() {
-        if (settings.level > 1.0F) {
-            this->fail("level", "the device runs a level of 1 at most");
+        if (settings.level > ceiling) {
+            this->fail("level", "above the device's ceiling");
         }
     }
 
@@ -1723,7 +1725,7 @@ struct LevelCappedAtStartSource : gr::Block<LevelCappedAtStartSource> {
 
 // A start or a restart whose block fails a setting in its start hook is answered 409 `settings_refused` with the key as
 // `<unique name>.<key>`. No run is left: the session reads `error` with no `execution_id`, and its settings read finds
-// no run.
+// no run. Once the device takes the level, a start after a refused start and a restart after a refused restart each run.
 TEST_F(TestBlockHttpTest, SettingFailedAsTheBlockStartsAnswers409AndLeavesNoRun) {
     static const bool registered =
         gr::globalBlockRegistry().insert<LevelCappedAtStartSource>("=gr4cp::test::LevelCappedAtStartSource");
@@ -1733,13 +1735,16 @@ TEST_F(TestBlockHttpTest, SettingFailedAsTheBlockStartsAnswers409AndLeavesNoRun)
     parameters:
       name: "capped0"
       level: 2.0
-  - id: "gr4cp::test::TerminalSettingsSink"
+  - id: "gr4cp::test::StreamEndpointSink"
     parameters:
       name: "sink0"
+      transport: "websocket"
+      payload_format: "series-window-json-v1"
 connections:
   - ["capped0", 0, "sink0", 0]
 )")["id"].get<std::string>();
     for (const auto* action : {"start", "restart"}) {
+        LevelCappedAtStartSource::ceiling = 1.0F;
         const auto answered = client->Post("/sessions/" + id + "/" + action, "", "application/json");
         ASSERT_TRUE(answered);
         ASSERT_EQ(answered->status, 409) << action << ": " << answered->body;
@@ -1759,6 +1764,16 @@ connections:
         const auto settings = client->Get("/sessions/" + id + "/blocks/capped0/settings");
         ASSERT_TRUE(settings);
         EXPECT_EQ(settings->status, 409) << settings->body;
+
+        LevelCappedAtStartSource::ceiling = 2.0F;
+        const auto retried = client->Post("/sessions/" + id + "/" + action, "", "application/json");
+        ASSERT_TRUE(retried);
+        ASSERT_EQ(retried->status, 200) << action << ": " << retried->body;
+        EXPECT_EQ(parse_json(retried)["state"], "running") << retried->body;
+        // The stream has an endpoint again: 426 answers a request for it that asks for no upgrade.
+        const auto stream = client->Get("/sessions/" + id + "/streams/sink0/ws");
+        ASSERT_TRUE(stream);
+        EXPECT_EQ(stream->status, 426) << stream->body;
     }
 }
 
