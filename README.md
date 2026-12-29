@@ -208,6 +208,8 @@ These answers have no JSON body:
 | 416 | The `Range` header is malformed or outside the answer |
 | 426 | A request to a WebSocket stream route asks for no upgrade |
 
+A malformed percent escape in the path, such as `%zz`, answers 400 with `validation_error`.
+
 The server closes the connection without an answer when the request body is over 1 MiB or the request line and headers are over 8 KiB.
 
 An HTTP stream route forwards the answer of the block's own endpoint, with its status.

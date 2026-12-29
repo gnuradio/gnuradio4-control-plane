@@ -3,6 +3,7 @@
 #include "../catalog/block_catalog_json.hpp"
 #include "session_json.hpp"
 
+#include <charconv>
 #include <optional>
 #include <regex>
 #include <string>
@@ -51,15 +52,19 @@ WasmResponse no_content_response() {
     return WasmResponse{204, "", ""};
 }
 
+// Decodes percent escapes and `+`. Throws ValidationError for a malformed escape.
 std::string decode_percent_encoded(std::string_view value) {
     std::string decoded;
     decoded.reserve(value.size());
     for (std::size_t index = 0; index < value.size(); ++index) {
         const char ch = value[index];
         if (ch == '%' && index + 2 < value.size()) {
-            const auto hex = value.substr(index + 1, 2);
-            const auto byte = static_cast<char>(std::stoi(std::string(hex), nullptr, 16));
-            decoded.push_back(byte);
+            const auto* const hex = value.data() + index + 1;
+            unsigned byte = 0;
+            if (std::from_chars(hex, hex + 2, byte, 16).ptr != hex + 2) {
+                throw app::ValidationError("the request holds a malformed percent escape");
+            }
+            decoded.push_back(static_cast<char>(byte));
             index += 2;
         } else if (ch == '+') {
             decoded.push_back(' ');
@@ -254,10 +259,10 @@ WasmResponse WasmApi::dispatch(const std::string& method, const std::string& tar
 
     const auto query_start = target.find('?');
     const auto path = query_start == std::string::npos ? target : target.substr(0, query_start);
-    const QueryParams params(query_start == std::string::npos ? std::string_view{}
-                                                              : std::string_view(target).substr(query_start + 1));
 
     try {
+        const QueryParams params(query_start == std::string::npos ? std::string_view{}
+                                                                  : std::string_view(target).substr(query_start + 1));
         std::smatch matches;
 
         if (method == "GET") {
