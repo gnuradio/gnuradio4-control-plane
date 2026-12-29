@@ -134,8 +134,8 @@ BlockNotFoundError make_block_not_found_error(const std::map<std::string, Block,
 }
 
 // Returns the block `requested_block_target` names: the block with that name, else the one with that unique name, else
-// the one with that `name` setting, or null. Throws BlockNotFoundError with the candidates when two blocks carry the
-// name or the `name` setting.
+// the one with that `name` setting, or null. Throws BlockNameAmbiguousError with the candidates when two blocks
+// carry the name or the `name` setting.
 template <typename Block>
 Block* resolve_runtime_block(std::map<std::string, Block, std::less<>>& blocks,
                                        std::string_view requested_block_target) {
@@ -151,9 +151,9 @@ Block* resolve_runtime_block(std::map<std::string, Block, std::less<>>& blocks,
             for (const auto* block : matches) {
                 candidates += candidates.empty() ? describe_runtime_block(*block) : ", " + describe_runtime_block(*block);
             }
-            throw BlockNotFoundError(std::format("block name {} names more than one runtime block: {}",
-                                                 requested_block_target,
-                                                 candidates));
+            throw BlockNameAmbiguousError(std::format("block name {} names more than one runtime block: {}",
+                                                      requested_block_target,
+                                                      candidates));
         }
         return matches.empty() ? nullptr : matches.front();
     };

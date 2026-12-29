@@ -1479,6 +1479,41 @@ connections:
     EXPECT_EQ(stopped->status, 200) << stopped->body;
 }
 
+// A settings request for a name that two blocks share is answered 400 with the code `block_name_ambiguous`.
+TEST_F(TestBlockHttpTest, SettingsOfANameThatTwoBlocksShareAnswer400) {
+    const auto id = create_session_with_graph(R"(blocks:
+  - id: "gr4cp::test::LimitedSource"
+    unique_name: "first"
+    parameters:
+      name: "twin"
+  - id: "gr4cp::test::LimitedSource"
+    unique_name: "second"
+    parameters:
+      name: "twin"
+  - id: "gr4cp::test::TerminalSettingsSink"
+    parameters:
+      name: "sink0"
+  - id: "gr4cp::test::TerminalSettingsSink"
+    parameters:
+      name: "sink1"
+connections:
+  - ["first", 0, "sink0", 0]
+  - ["second", 0, "sink1", 0]
+)")["id"].get<std::string>();
+    const auto started = client->Post("/sessions/" + id + "/start", "", "application/json");
+    ASSERT_TRUE(started);
+    ASSERT_EQ(started->status, 200) << started->body;
+
+    const auto path = "/sessions/" + id + "/blocks/twin/settings";
+    const auto read = client->Get(path);
+    const auto update = client->Post(path, R"({"gain":0.5})", "application/json");
+    for (const auto* response : {&read, &update}) {
+        ASSERT_TRUE(*response);
+        EXPECT_EQ((*response)->status, 400) << (*response)->body;
+        EXPECT_EQ(parse_json(*response)["error"]["code"], "block_name_ambiguous") << (*response)->body;
+    }
+}
+
 // A start or a restart whose graph holds a value core refuses as it builds the graph is answered 409 with the code
 // `settings_refused` and each refused entry as core keys it: `<unique name>.<key>`, and the unique name alone for a
 // check's refusal that names no setting. The session reads the error. A graph with a block type no plugin has or with

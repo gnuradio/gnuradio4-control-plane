@@ -1008,8 +1008,8 @@ connections:
             } else {
                 (void)runtime_.get_block_settings(session, "twin");
             }
-            ADD_FAILURE() << "expected BlockNotFoundError, write=" << write;
-        } catch (const gr4cp::runtime::BlockNotFoundError& error) {
+            ADD_FAILURE() << "expected BlockNameAmbiguousError, write=" << write;
+        } catch (const gr4cp::runtime::BlockNameAmbiguousError& error) {
             const std::string message = error.what();
             EXPECT_NE(message.find("block name twin names more than one runtime block"), std::string::npos) << message;
             std::size_t candidates = 0;
@@ -1021,7 +1021,7 @@ connections:
     }
 
     runtime_.stop(session);
-    EXPECT_THROW((void)runtime_.get_block_settings(session, "twin"), gr4cp::runtime::BlockNotFoundError);
+    EXPECT_THROW((void)runtime_.get_block_settings(session, "twin"), gr4cp::runtime::BlockNameAmbiguousError);
     EXPECT_NO_THROW((void)runtime_.get_block_settings(session, "sink_a"));
     EXPECT_NO_THROW((void)runtime_.get_block_settings(session, "sink_b"));
     runtime_.destroy(session);

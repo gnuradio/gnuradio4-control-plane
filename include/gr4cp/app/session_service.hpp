@@ -32,6 +32,12 @@ public:
     using std::runtime_error::runtime_error;
 };
 
+// More than one block of the session carries the requested name.
+class BlockNameAmbiguousError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
 class InvalidStateError : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
