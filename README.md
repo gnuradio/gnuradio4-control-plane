@@ -316,6 +316,21 @@ catalog process. A null default means unavailable. When `runtime_default` is tru
 the effective value depends on runtime information. The default stays null even
 if observation sees a placeholder such as zero or an empty string.
 
+HTTP and WASM use the same setting fields. Treat absent metadata as unspecified.
+Use `declared_type` for precision and `type` for the general value shape. Preserve
+decimal strings for 64-bit integers, arrays, maps and complex objects with
+`real` and `imag`. False, zero and empty text are valid declared defaults.
+Explicit instance observation adds `observed_value` separately. Read the session
+settings for live values.
+
+Respect `runtime_mutability` restrictions even when `update_policy` is absent.
+A writable setting with no policy is normally live. Reserve `stopped` and
+`topology` changes for graph authoring. Treat unknown policies conservatively.
+Display `unit` and `limits` when present. Validate against `minimum`, `maximum`,
+their `_excluded` flags, and the typed `one_of` subset of possible values.
+Use `enum_choices` for enum names. Avoid inferring constraints from prose.
+The runtime makes the final decision on every submitted change.
+
 Port lists follow declaration order. A fixed array has a `fixed_extent` and uses
 indexed endpoints such as `in#0`. A dynamic collection can name its
 `size_parameter`. Its inclusive bounds are `min_port_count` and `max_port_count` when

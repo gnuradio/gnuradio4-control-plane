@@ -29,12 +29,13 @@ struct DiscoveryFixture : gr::Block<DiscoveryFixture<Fails>> {
     inline static int constructions = 0;
     gr::PortOut<float> out;
     struct Settings {
-        gr::Annotated<float, gr::Doc<"documented gain">> gain = 2.5f;
+        gr::Annotated<float, gr::Doc<"documented gain">, gr::Unit<"dB">, gr::Limits<gr::Min<0.f>, gr::Max<10.f>>> gain = 2.5f;
         gr::Annotated<std::string, gr::RuntimeDefault> serial{};
         bool enabled = false;
-        int count = 0;
+        gr::Annotated<int, gr::StoppedOnly, gr::Limits<gr::OneOf<0, 2, 8>>> count = 0;
+        std::uint64_t wide = UINT64_MAX;
         std::string label{};
-        GR_MAKE_REFLECTABLE(Settings, gain, serial, enabled, count, label);
+        GR_MAKE_REFLECTABLE(Settings, gain, serial, enabled, count, label, wide);
     } settings;
     GR_MAKE_REFLECTABLE(DiscoveryFixture, out, settings);
     float processOne() const noexcept { return settings.gain; }
@@ -55,7 +56,7 @@ TEST(Gr4BlockCatalogProviderTest, StaticDiscoveryAndFailedInstanceEnrichment) {
     const auto declared = provider.listDeclaredTypes();
     EXPECT_EQ(DiscoveryFixture<true>::constructions, 0);
     EXPECT_EQ(DiscoveryFixture<false>::constructions, 0);
-    const auto verify = [](const auto& catalog, std::string_view id, double expected) {
+    const auto verify = [](const auto& catalog, std::string_view id, std::optional<double> observed) {
         const auto block = std::find_if(catalog.begin(), catalog.end(), [&](const auto& value) { return value.id == id; });
         ASSERT_NE(block, catalog.end());
         EXPECT_EQ(block->summary, "documented without construction");
@@ -67,7 +68,19 @@ TEST(Gr4BlockCatalogProviderTest, StaticDiscoveryAndFailedInstanceEnrichment) {
         ASSERT_NE(gain, block->parameters.end());
         EXPECT_EQ(gain->summary, "documented gain");
         EXPECT_FALSE(gain->runtime_mutability);
-        EXPECT_EQ(gain->default_value, expected);
+        EXPECT_EQ(gain->default_value, 2.5);
+        EXPECT_EQ(gain->observed_value.has_value(), observed.has_value());
+        if (observed) EXPECT_EQ(gain->observed_value, nlohmann::json(*observed));
+        EXPECT_EQ(gain->declared_type, "float32");
+        EXPECT_EQ(gain->unit, "dB");
+        EXPECT_EQ(gain->minimum, gr4cp::domain::BlockParameterConstraint(0.0));
+        EXPECT_EQ(gain->maximum, gr4cp::domain::BlockParameterConstraint(10.0));
+        EXPECT_EQ(gain->minimum_excluded, false);
+        EXPECT_FALSE(gain->update_policy);
+        const auto count = std::ranges::find(block->parameters, "count", &gr4cp::domain::BlockParameterDescriptor::name);
+        ASSERT_NE(count, block->parameters.end());
+        EXPECT_EQ(count->update_policy, "stopped");
+        EXPECT_EQ(count->one_of, (std::vector<gr4cp::domain::BlockParameterConstraint>{0, 2, 8}));
         EXPECT_FALSE(gain->runtime_default);
         const auto serial = std::ranges::find(block->parameters, "serial", &gr4cp::domain::BlockParameterDescriptor::name);
         ASSERT_NE(serial, block->parameters.end());
@@ -82,11 +95,12 @@ TEST(Gr4BlockCatalogProviderTest, StaticDiscoveryAndFailedInstanceEnrichment) {
         verify_default("enabled", false);
         verify_default("count", 0);
         verify_default("label", "");
+        verify_default("wide", std::to_string(UINT64_MAX));
     };
-    verify(declared, "test::Unavailable", 2.5);
+    verify(declared, "test::Unavailable", std::nullopt);
     const auto ordinary = provider.list();
     EXPECT_EQ(ordinary, declared);
-    verify(ordinary, "test::Available", 2.5);
+    verify(ordinary, "test::Available", std::nullopt);
     EXPECT_EQ(DiscoveryFixture<true>::constructions, 0);
     EXPECT_EQ(DiscoveryFixture<false>::constructions, 0);
     EXPECT_THROW(provider.observeDefaultInstance("test::Unavailable"), gr4cp::catalog::CatalogLoadError);
@@ -234,6 +248,40 @@ TEST(Gr4BlockCatalogProviderTest, BlockDetailsIncludeBuiltinParametersAndExtende
     EXPECT_FALSE(signal_type->enum_type->empty());
 }
 
+struct RuntimeWidth : gr::Block<RuntimeWidth> {
+    std::vector<gr::PortIn<float>> left;
+    std::vector<gr::PortOut<float>> right;
+    struct Settings {
+        gr::Annotated<gr::Size_t, gr::PortCountFor<"left", "right">, gr::RuntimeDefault,
+                      gr::Limits<gr::Over<1U>, gr::Max<17U>>> width = 3U;
+        GR_MAKE_REFLECTABLE(Settings, width);
+    } settings;
+    GR_MAKE_REFLECTABLE(RuntimeWidth, left, right, settings);
+    gr::work::Status processBulk(auto&&...) { return gr::work::Status::OK; }
+};
+
+TEST(Gr4BlockCatalogProviderTest, RuntimeWidthDescribesBothCollectionsWithoutPredictingThePlaceholder) {
+    gr::BlockRegistry blocks;
+    gr::SchedulerRegistry schedulers;
+    ASSERT_TRUE(blocks.insert<RuntimeWidth>("=test::RuntimeWidth"));
+    auto loader = std::make_shared<gr::PluginLoader>(blocks, schedulers, std::span<const std::string>{});
+    const auto block = gr4cp::catalog::Gr4BlockCatalogProvider(loader).list().at(0);
+    const auto width = std::ranges::find(block.parameters, "width", &gr4cp::domain::BlockParameterDescriptor::name);
+    ASSERT_NE(width, block.parameters.end());
+    EXPECT_TRUE(width->runtime_default);
+    EXPECT_TRUE(width->default_value.is_null());
+    EXPECT_FALSE(width->observed_value);
+    EXPECT_EQ(width->update_policy, "topology");
+    EXPECT_EQ(width->minimum_excluded, true);
+    for (const auto* port : {&block.inputs.at(0), &block.outputs.at(0)}) {
+        EXPECT_EQ(port->size_parameter, "width");
+        EXPECT_EQ(port->min_port_count, 2);
+        EXPECT_EQ(port->max_port_count, 17);
+        EXPECT_FALSE(port->expected_port_count);
+        EXPECT_FALSE(port->current_port_count);
+    }
+}
+
 struct SchemaFixture : gr::Block<SchemaFixture> {
     std::array<gr::PortIn<float>, 0> zero;
     std::array<gr::PortIn<float>, 1> one;
@@ -320,6 +368,11 @@ TEST(Gr4BlockCatalogProviderTest, DynamicPortCollectionsExposeCollectionMetadata
     const auto declared = provider.list();
     const auto add = std::ranges::find(declared, "gr::blocks::math::Add<float32>", &gr4cp::domain::BlockDescriptor::id);
     ASSERT_NE(add, declared.end());
+    const auto width = std::ranges::find(add->parameters, "n_inputs", &gr4cp::domain::BlockParameterDescriptor::name);
+    ASSERT_NE(width, add->parameters.end());
+    EXPECT_EQ(width->update_policy, "topology");
+    EXPECT_EQ(width->minimum, gr4cp::domain::BlockParameterConstraint(1));
+    EXPECT_EQ(width->maximum, gr4cp::domain::BlockParameterConstraint(32));
     ASSERT_EQ(add->inputs.size(), 1U);
     EXPECT_EQ(add->inputs.front().name, "in");
     EXPECT_EQ(add->inputs.front().type, "float32");

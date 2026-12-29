@@ -405,7 +405,9 @@ struct LimitedSource : gr::Block<LimitedSource> {
     struct Settings {
         gr::Annotated<float, gr::Limits<gr::Min<0.0F>, gr::Max<1.0F>>> gain = 0.5F;
 
-        GR_MAKE_REFLECTABLE(Settings, gain);
+        gr::Annotated<int, gr::StoppedOnly> mode = 1;
+
+        GR_MAKE_REFLECTABLE(Settings, gain, mode);
     } settings;
 
     GR_MAKE_REFLECTABLE(LimitedSource, out, settings);
