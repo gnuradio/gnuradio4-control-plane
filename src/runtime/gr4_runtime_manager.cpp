@@ -517,16 +517,21 @@ void Gr4RuntimeManager::start(const domain::Session& session) {
     resources->teardown_complete = false;
     resources->lifecycle_phase = LifecyclePhase::Starting;
     const auto started = execution.runtime->start();
-    if (const auto refused = started.has_value() ? detail::failed_keys(*started) : started.error();
-        !started.has_value() || !refused.empty()) {
+    auto refused = started.has_value() ? detail::failed_keys(*started) : gr::settings::Rejected{};
+    if (!started.has_value() || !refused.empty()) {
         resources->lifecycle_phase = LifecyclePhase::Idle;
         resources->teardown_complete = true;
-        // an entry keyed by a block's unique name refuses the blocks' settings; the scheduler's entry and an entry with an
-        // empty key (an empty handle, a run in progress, a run thread that did not start) are a runtime error
-        const auto failure = runtime_error(session, "start", gr::settings::describeRejected(refused));
-        const auto scheduler = execution.runtime->scheduler().uniqueName();
-        const bool settings_refused = std::ranges::any_of(
-            refused, [&scheduler](const auto& entry) { return !entry.key.empty() && entry.key != scheduler; });
+        std::string reason = "stopped during the start";  // result() holds no error when a stop ended the run
+        if (!started.has_value()) {
+            if (const auto ended = execution.runtime->result(); !ended.has_value()) {
+                refused = ended.error().rejected;  // the refused settings, empty for any other error
+                reason = ended.error().message;
+            }
+        }
+        const bool settings_refused = !refused.empty();
+        const auto failure = runtime_error(session, "start",
+                                           settings_refused ? gr::settings::describeRejected(refused)
+                                                            : std::format("{}: {}", execution.runtime->scheduler().uniqueName(), reason));
         if (started.has_value()) {  // a key the start hook failed: the run that started is stopped and dropped
             execution.runtime->stop();
             release_stream_bindings_locked(*resources);
