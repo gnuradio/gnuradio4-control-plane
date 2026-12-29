@@ -275,6 +275,14 @@ TEST_F(WasmApiTest, NameInAPathIsDecodedOnceOnEveryRoute) {
         EXPECT_EQ(served->status, 400) << served->body;
         EXPECT_EQ(api.dispatch("GET", target, "").status, 400) << target;
     }
+
+    const auto served = client.Get("/blocks/x%25zz");
+    ASSERT_TRUE(served);
+    const auto dispatched = api.dispatch("GET", "/blocks/x%25zz", "");
+    for (const auto& [status, body] : {std::pair{served->status, served->body}, std::pair{dispatched.status, dispatched.body}}) {
+        EXPECT_EQ(status, 404) << body;
+        EXPECT_EQ(Json::parse(body).at("error").at("code"), "block_not_found") << body;
+    }
 }
 
 }  // namespace
