@@ -172,6 +172,10 @@ TEST(Gr4BlockCatalogProviderTest, BlockDetailsIncludeBuiltinParametersAndExtende
     EXPECT_FALSE(amplitude->enum_source.has_value());
     EXPECT_FALSE(amplitude->allow_custom_value.has_value());
 
+    const auto* sample_rate = parameter_by_name("sample_rate");
+    ASSERT_NE(sample_rate, nullptr);
+    EXPECT_EQ(sample_rate->unit, std::optional<std::string>("Hz"));
+
     EXPECT_EQ(signal_type->type, "string");
     EXPECT_EQ(signal_type->summary, "signal type");
     EXPECT_EQ(signal_type->enum_choices,

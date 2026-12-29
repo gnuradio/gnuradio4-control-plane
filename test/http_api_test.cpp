@@ -239,6 +239,7 @@ public:
                     parameter.runtime_mutability = "mutable";
                     parameter.value_kind = "scalar";
                     parameter.ui_hint = "advanced";
+                    parameter.unit = "dB";
                     return parameter;
                 }()},
             },
@@ -2505,6 +2506,7 @@ TEST_F(HttpApiTest, GetBlockByIdIncludesExtendedParameterMetadataWhenAvailable) 
     EXPECT_EQ(parameter["runtime_mutability"], "mutable");
     EXPECT_EQ(parameter["value_kind"], "scalar");
     EXPECT_EQ(parameter["ui_hint"], "advanced");
+    EXPECT_EQ(parameter["unit"], "dB");
     EXPECT_FALSE(parameter.contains("enum_labels"));
     EXPECT_FALSE(parameter.contains("enum_source"));
     EXPECT_FALSE(parameter.contains("allow_custom_value"));
@@ -2524,6 +2526,7 @@ TEST_F(HttpApiTest, GetBlockByIdOmitsUnknownExtendedParameterMetadata) {
     EXPECT_FALSE(parameter.contains("enum_labels"));
     EXPECT_FALSE(parameter.contains("enum_source"));
     EXPECT_FALSE(parameter.contains("ui_hint"));
+    EXPECT_FALSE(parameter.contains("unit"));
     EXPECT_FALSE(parameter.contains("allow_custom_value"));
 }
 
