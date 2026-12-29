@@ -3,6 +3,7 @@
 #include "../catalog/block_catalog_json.hpp"
 #include "session_json.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <optional>
 #include <regex>
@@ -52,27 +53,32 @@ WasmResponse no_content_response() {
     return WasmResponse{204, "", ""};
 }
 
-// Decodes percent escapes and `+`. Throws ValidationError for a malformed escape.
+// Decodes percent escapes. Throws ValidationError for a malformed escape.
 std::string decode_percent_encoded(std::string_view value) {
     std::string decoded;
     decoded.reserve(value.size());
     for (std::size_t index = 0; index < value.size(); ++index) {
         const char ch = value[index];
-        if (ch == '%' && index + 2 < value.size()) {
-            const auto* const hex = value.data() + index + 1;
+        const auto hex = value.substr(index + 1, 2);
+        if (ch == '%' && hex.size() == 2 && hex.find('/') == std::string_view::npos) {
             unsigned byte = 0;
-            if (std::from_chars(hex, hex + 2, byte, 16).ptr != hex + 2) {
+            if (std::from_chars(hex.data(), hex.data() + 2, byte, 16).ptr != hex.data() + 2) {
                 throw app::ValidationError("the request holds a malformed percent escape");
             }
             decoded.push_back(static_cast<char>(byte));
             index += 2;
-        } else if (ch == '+') {
-            decoded.push_back(' ');
         } else {
             decoded.push_back(ch);
         }
     }
     return decoded;
+}
+
+// Decodes a key or a value of a query, where a `+` stands for a space.
+std::string decode_query_part(std::string_view value) {
+    std::string part(value);
+    std::ranges::replace(part, '+', ' ');
+    return decode_percent_encoded(part);
 }
 
 // Query parameters of the dispatched request target, already percent-decoded.
@@ -86,10 +92,10 @@ public:
             if (!token.empty()) {
                 const auto separator = token.find('=');
                 if (separator == std::string_view::npos) {
-                    params_.emplace_back(decode_percent_encoded(token), std::string{});
+                    params_.emplace_back(decode_query_part(token), std::string{});
                 } else {
-                    params_.emplace_back(decode_percent_encoded(token.substr(0, separator)),
-                                         decode_percent_encoded(token.substr(separator + 1)));
+                    params_.emplace_back(decode_query_part(token.substr(0, separator)),
+                                         decode_query_part(token.substr(separator + 1)));
                 }
             }
             if (end == std::string_view::npos) {
