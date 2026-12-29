@@ -206,7 +206,7 @@ TEST_F(CliTest, GetMissingSessionReturnsServerErrorMessage) {
     const auto [exit_code, output] = run_cli("sessions get sess_missing --url " + shell_quote(url));
 
     EXPECT_EQ(exit_code, 1);
-    EXPECT_NE(output.find("not_found"), std::string::npos);
+    EXPECT_NE(output.find("session_not_found"), std::string::npos);
 }
 
 TEST_F(CliTest, StartRunningSessionReturnsConflictMessage) {

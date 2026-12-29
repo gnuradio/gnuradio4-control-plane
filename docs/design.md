@@ -63,7 +63,9 @@ Lifecycle rules:
 - `start`, `stop`, `restart` and `remove` read the run first. A run that ended by itself is recorded before the action.
 - every read of a running session observes its run. The last error a block reported becomes `last_error`. A run that ended by itself moves the session to `stopped`, or to `error` with the run's error. The ended run is destroyed after the service releases its lock.
 - runtime failures are recorded on the session as `error` with `last_error`, then surfaced as application errors.
-- a `start` or `restart` that stops on a setting, a value or an undeclared parameter that core refuses while it builds the graph or one that it refuses as the graph starts, is a start-settings error, answered 409 with the error code `settings_refused` and each such key as `<unique name>.<key>` with its reason, by the block's unique name. An entry that names no key, such as a block's check that refuses the graph's values as a whole, reads `<unique name>: <reason>`. No run is left. Every other failed start or restart is a runtime error, answered 500.
+- a `start` or `restart` that stops on a setting, a value or an undeclared parameter that core refuses while it builds the graph or one that it refuses as the graph starts, is a start-settings error, answered 409 with the error code `settings_refused` and each such key as `<unique name>.<key>` with its reason, by the block's unique name. An entry that names no key, such as a block's check that refuses the graph's values as a whole, reads `<unique name>: <reason>`. No run is left.
+- a `start` or `restart` that cannot build the graph is a graph-refused error, answered 409 with the error code `graph_refused`. The stream metadata is invalid, the document does not load, a block's constructor fails, two ports cannot be connected, or no scheduler has the id the session names. No run is left.
+- every other failed `start` or `restart` is a runtime error, answered 500.
 
 Business rules belong in `SessionService` or the specific application service responsible for the feature. They do not belong in route handlers or the CLI.
 
@@ -80,8 +82,12 @@ The public product API is limited to these endpoints:
 - `POST /sessions/{id}/restart`
 - `POST /sessions/{id}/blocks/{unique_name}/settings`
 - `GET /sessions/{id}/blocks/{unique_name}/settings`
+- `GET /sessions/{id}/streams/{stream}/http`
+- `GET /sessions/{id}/streams/{stream}/ws`
 - `GET /blocks`
 - `GET /blocks/{id}`
+- `GET /schedulers`
+- `GET /schedulers/{id}`
 
 `GET /healthz` is temporary bootstrap infrastructure and is not part of the product API.
 
@@ -167,7 +173,7 @@ Rules:
 - an update needs a running session; stopped or errored sessions, and a run that is ending by itself, return conflict errors
 - a read of a session whose run has ended, by itself or by a stop, answers with the settings the run left; the runtime copies the final settings after the workers and stop hooks finish, then releases the block handles; the copy runs outside the service lock, has no byte cap and lasts until the next prepare or delete. A failed start or restart clears the execution ID, since the previous run’s values may have been discarded. A capture failure is reported on reads of the affected block
 - a read of a session that has not run, or whose run is stopping, returns a conflict error
-- a name that more than one block carries is refused with the candidates
+- a name that more than one block carries returns a block-not-found error with the candidates
 - stored GRC content is not inspected to fabricate values
 
 `POST /settings` stages the JSON object's values on the block, which applies them at its next work call. `applied_via` names the mode:
@@ -221,15 +227,16 @@ Stream handling remains runtime-owned:
 - active descriptors are scoped to the running session generation
 - stored graph content is not rewritten during runtime preparation
 - authored endpoint values may remain in graph content, but runtime-owned bindings define the active descriptor for supported managed stream metadata
-- invalid supported stream metadata fails start or restart explicitly
+- invalid supported stream metadata fails start or restart with a graph-refused error
 - the stream routes read the session as `GET /sessions/{id}` does, and a run that is ending by itself returns a conflict error
+- a stream id that the run does not have on the requested route returns a stream-not-found error
 - absence of supported stream metadata leaves the session on the no-stream-descriptor path
 
 Do not introduce public stream, websocket, SSE, diagnostics, or history surfaces as part of this feature area.
 
 ## Error Handling
 
-Application services raise typed errors for validation, not-found, invalid-state, runtime, start-settings, catalog, and scheduler-catalog failures. The HTTP layer maps those errors into stable JSON error responses.
+Application services raise typed errors for validation, not-found, invalid-state, runtime, start-settings, graph-refused, catalog, and scheduler-catalog failures. The HTTP layer maps those errors into stable JSON error responses. A not-found error carries the error code of its kind: a session, a block, a scheduler or a stream. The README lists every status and code.
 
 Route handlers should not inspect exception internals beyond this mapping. Application services should provide messages that are useful to operators while preserving the narrow API contract.
 

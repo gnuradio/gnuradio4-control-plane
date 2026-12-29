@@ -15,6 +15,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <ranges>
 #include <span>
@@ -191,6 +192,17 @@ gr::pmt::Value decode_complex(const gr::pmt::Value& value) {
         return result;
     };
     return std::complex<double>(part(real), part(imag));
+}
+
+// Returns whether `reason`, the text of a start that core refused, says that two ports cannot be connected: their types
+// differ, or a block lacks the port. Core gives no other mark of this cause.
+bool refuses_a_connection(std::string_view reason) {
+    return reason.starts_with("edges could not be connected");
+}
+
+StreamNotFoundError stream_not_found(const domain::Session& session, std::string_view action, const std::string& stream_id) {
+    return StreamNotFoundError(
+        std::format("session {} {} failed: stream not found in active runtime resources: {}", session.id, action, stream_id));
 }
 
 SessionNotRunningError not_running(const domain::Session& session, std::string_view action) {
@@ -529,16 +541,22 @@ void Gr4RuntimeManager::start(const domain::Session& session) {
             }
         }
         const bool settings_refused = !refused.empty();
+        const bool connection_refused = !settings_refused && refuses_a_connection(reason);
         const auto failure = runtime_error(session, "start",
                                            settings_refused ? gr::settings::describeRejected(refused)
                                                             : std::format("{}: {}", execution.runtime->scheduler().uniqueName(), reason));
-        if (started.has_value()) {  // a key the start hook failed: the run that started is stopped and dropped
+        if (started.has_value()) {  // a key the start hook failed: the run that started is stopped
             execution.runtime->stop();
+        }
+        if (started.has_value() || connection_refused) {
             release_stream_bindings_locked(*resources);
             resources->execution.reset();
         }
         if (settings_refused) {
             throw StartSettingsError(failure.what());
+        }
+        if (connection_refused) {
+            throw GraphRefusedError(failure.what());
         }
         throw failure;
     }
@@ -594,10 +612,6 @@ std::optional<domain::StreamRuntimePlan> Gr4RuntimeManager::active_stream_plan(c
 }
 
 HttpStreamResponse Gr4RuntimeManager::fetch_http_stream(const domain::Session& session, const std::string& stream_id) {
-#ifdef __EMSCRIPTEN__
-    (void)stream_id;
-    throw runtime_error(session, "stream fetch", "HTTP stream fetch is not available in WASM builds");
-#else
     domain::InternalStreamBinding internal;
     {
         const auto run = live_execution(session);
@@ -610,11 +624,14 @@ HttpStreamResponse Gr4RuntimeManager::fetch_http_stream(const domain::Session& s
             return binding.plan.stream_id == stream_id && binding.plan.transport != "websocket";
         });
         if (binding_it == bindings.end()) {
-            throw runtime_error(session, "stream fetch", "stream not found in active runtime resources: " + stream_id);
+            throw stream_not_found(session, "stream fetch", stream_id);
         }
         internal = binding_it->internal;
     }
 
+#ifdef __EMSCRIPTEN__
+    throw runtime_error(session, "stream fetch", "HTTP stream fetch is not available in WASM builds");
+#else
     stream_debug(std::format("session={} stream_id={} fetch_target={}", session.id, stream_id, internal.endpoint));
 
     httplib::Client client(internal.host, internal.port);
@@ -659,7 +676,7 @@ WebSocketStreamRoute Gr4RuntimeManager::resolve_websocket_stream(const domain::S
         return binding.plan.stream_id == stream_id && binding.plan.transport == "websocket";
     });
     if (binding_it == bindings.end()) {
-        throw runtime_error(session, "websocket route", "stream not found in active runtime resources: " + stream_id);
+        throw stream_not_found(session, "websocket route", stream_id);
     }
 
     return WebSocketStreamRoute{.internal = binding_it->internal};
@@ -869,7 +886,7 @@ Gr4RuntimeManager::Execution& Gr4RuntimeManager::prepare_locked(const domain::Se
     }
 
     if (const auto contract_error = domain::validate_stream_runtime_contract(session); contract_error.has_value()) {
-        throw runtime_error(session, "prepare", *contract_error);
+        throw GraphRefusedError(runtime_error(session, "prepare", *contract_error).what());
     }
 
     release_stream_bindings_locked(resources);
@@ -896,6 +913,7 @@ Gr4RuntimeManager::Execution& Gr4RuntimeManager::prepare_locked(const domain::Se
 
     auto execution = std::make_unique<Execution>();
     bool refused_a_setting = false;  // core refused a value of the graph's blocks as it built them
+    bool refused_the_graph = true;   // the document has not loaded, or no scheduler has the id the session names
     try {
         std::map<std::string, gr::property_map, std::less<>> overrides;
         for (const auto& binding : stream_bindings) {
@@ -911,6 +929,7 @@ Gr4RuntimeManager::Execution& Gr4RuntimeManager::prepare_locked(const domain::Se
             throw std::runtime_error(refused_a_setting ? gr::settings::describeRejected(refused)
                                                        : graph.error().message);
         }
+        refused_the_graph = false;
         for (auto& block : graph->blocks(gr::RuntimeGraph::Recursive::Yes)) {
             execution->blocks.emplace(std::string(block.uniqueName()), block);
         }
@@ -919,6 +938,7 @@ Gr4RuntimeManager::Execution& Gr4RuntimeManager::prepare_locked(const domain::Se
                                                                    : default_scheduler_type(*loader_);
         auto runtime = gr::Runtime::create(std::move(*graph), scheduler);
         if (!runtime.has_value()) {
+            refused_the_graph = !std::ranges::contains(loader_->availableSchedulers(), scheduler);
             throw std::runtime_error(runtime.error().message);
         }
         execution->runtime.emplace(std::move(*runtime));
@@ -929,6 +949,9 @@ Gr4RuntimeManager::Execution& Gr4RuntimeManager::prepare_locked(const domain::Se
         const auto failure = runtime_error(session, "prepare", error.what());
         if (refused_a_setting) {
             throw StartSettingsError(failure.what());
+        }
+        if (refused_the_graph && dynamic_cast<const std::bad_alloc*>(&error) == nullptr) {
+            throw GraphRefusedError(failure.what());
         }
         throw failure;
     }

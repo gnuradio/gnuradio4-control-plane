@@ -180,11 +180,13 @@ ErrorDetails current_error_details() {
     } catch (const app::ValidationError& error) {
         return {400, "validation_error", error.what()};
     } catch (const app::NotFoundError& error) {
-        return {404, "not_found", error.what()};
+        return {404, error.code(), error.what()};
     } catch (const app::InvalidStateError& error) {
         return {409, "invalid_state", error.what()};
     } catch (const app::StartSettingsError& error) {
         return {409, "settings_refused", error.what()};
+    } catch (const app::GraphRefusedError& error) {
+        return {409, "graph_refused", error.what()};
     } catch (const app::RuntimeError& error) {
         return {500, "runtime_error", error.what()};
     } catch (const catalog::SchedulerCatalogLoadError& error) {

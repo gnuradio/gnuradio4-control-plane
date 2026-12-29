@@ -166,11 +166,13 @@ WasmResponse current_error_response() {
     } catch (const app::ValidationError& error) {
         return error_response(400, "validation_error", error.what());
     } catch (const app::NotFoundError& error) {
-        return error_response(404, "not_found", error.what());
+        return error_response(404, error.code(), error.what());
     } catch (const app::InvalidStateError& error) {
         return error_response(409, "invalid_state", error.what());
     } catch (const app::StartSettingsError& error) {
         return error_response(409, "settings_refused", error.what());
+    } catch (const app::GraphRefusedError& error) {
+        return error_response(409, "graph_refused", error.what());
     } catch (const app::RuntimeError& error) {
         return error_response(500, "runtime_error", error.what());
     } catch (const catalog::SchedulerCatalogLoadError& error) {

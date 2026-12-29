@@ -153,8 +153,12 @@ The public product API is limited to these endpoints:
 - `POST /sessions/{id}/restart`
 - `POST /sessions/{id}/blocks/{unique_name}/settings`
 - `GET /sessions/{id}/blocks/{unique_name}/settings`
+- `GET /sessions/{id}/streams/{stream}/http`
+- `GET /sessions/{id}/streams/{stream}/ws`
 - `GET /blocks`
 - `GET /blocks/{id}`
+- `GET /schedulers`
+- `GET /schedulers/{id}`
 
 `GET /healthz` is a temporary bootstrap endpoint and is not part of the product API.
 HTTP and WebAssembly health and session responses include `server_instance_id`, stable
@@ -172,6 +176,40 @@ Errors are returned as JSON:
   }
 }
 ```
+
+The status and the code name the cause. Clients branch on these two. The message is for a person to read.
+
+| Status | Code | Cause |
+|---|---|---|
+| 400 | `validation_error` | The request is malformed, or a settings update holds a value or a name the block refuses |
+| 404 | `session_not_found` | No session has the id |
+| 404 | `block_not_found` | The catalog has no block type with the id, or not exactly one block of the session has the name |
+| 404 | `scheduler_not_found` | No scheduler has the id |
+| 404 | `stream_not_found` | The running session has no stream with the id on that route |
+| 404 | `not_found` | WebAssembly module only: no route matches the method and the path |
+| 409 | `invalid_state` | The state of the session does not allow the request |
+| 409 | `settings_refused` | A start or restart stops on a setting of the graph |
+| 409 | `graph_refused` | A start or restart cannot build the graph: the stream metadata is invalid, the document does not load, a block's constructor fails, two ports cannot be connected, or no scheduler has the `scheduler_id` |
+| 500 | `runtime_error` | A start, stop, restart, removal, stream request or settings request fails for another reason |
+| 500 | `catalog_error` | The block catalog cannot be read |
+| 500 | `scheduler_catalog_error` | The scheduler catalog cannot be read |
+| 500 | `internal_error` | Any other fault of the server |
+| 502 | `bad_gateway` | The server got no answer from its internal route, for example within 45 s |
+
+These answers have no JSON body:
+
+| Status | Cause |
+|---|---|
+| 400 | A `multipart/form-data` body names no boundary |
+| 404 | No route matches the method and the path |
+| 405 | The method is not `GET`, `POST` or `DELETE` |
+| 413 | A body over 8 KiB has the content type `application/x-www-form-urlencoded` |
+| 416 | The `Range` header is malformed or outside the answer |
+| 426 | A request to a WebSocket stream route asks for no upgrade |
+
+The server closes the connection without an answer when the request body is over 1 MiB or the request line and headers are over 8 KiB.
+
+An HTTP stream route forwards the answer of the block's own endpoint, with its status.
 
 ## Session Lifecycle
 
@@ -215,7 +253,7 @@ Session responses include `id`, `name`, `state`, `created_at`, `updated_at`, and
 
 Each successful session start or restart returns a new `execution_id`, retained with the run’s completion reason after it ends. Final block settings are copied without a byte cap after stop hooks finish, so settings remain readable while the runtime releases the blocks. A failed start or restart clears `execution_id`; it no longer names the previous run’s settings.
 
-Each read of a running session checks its run. The last error a block reported becomes `last_error`. A graph that finished reads `stopped`, and a graph that failed reads `error` with the run's error. Starting, stopping, restarting or deleting a session whose run already ended succeeds. A stop cancels the run: it does not wait for the blocks to process the samples already in the graph. A stop of a run that failed answers with the session in `error` and the run's error. A stop that fails leaves the session in `error`, and a second stop answers the session as it stands. A start or a restart answers 409 with the error code `settings_refused` when GNU Radio 4 refuses a value or an undeclared parameter of the graph while it builds the graph, or refuses a block's setting as the graph starts. The answer names each such key as `<unique name>.<key>` with its reason, by the block's unique name. An entry that names no key, such as a block's check that refuses the graph's values as a whole, reads `<unique name>: <reason>`. No run is left, and the session reads `error`. Every other failed start or restart answers 500.
+Each read of a running session checks its run. The last error a block reported becomes `last_error`. A graph that finished reads `stopped`, and a graph that failed reads `error` with the run's error. Starting, stopping, restarting or deleting a session whose run already ended succeeds. A stop cancels the run: it does not wait for the blocks to process the samples already in the graph. A stop of a run that failed answers with the session in `error` and the run's error. A stop that fails leaves the session in `error`, and a second stop answers the session as it stands. A start or a restart answers 409 with the error code `settings_refused` when GNU Radio 4 refuses a value or an undeclared parameter of the graph while it builds the graph, or refuses a block's setting as the graph starts. The answer names each such key as `<unique name>.<key>` with its reason, by the block's unique name. An entry that names no key, such as a block's check that refuses the graph's values as a whole, reads `<unique name>: <reason>`. A start or a restart answers 409 with the error code `graph_refused` when it cannot build the graph: the stream metadata is invalid, the document does not load, for example because no plugin has a block type it names, a block's constructor fails, two ports cannot be connected, or no scheduler has the `scheduler_id`. After each of these answers no run is left, and the session reads `error`. Every other failed start or restart answers 500.
 
 ## Runtime Stream Descriptors
 
@@ -243,8 +281,9 @@ Behavior notes:
 - `streams` appears only for running sessions.
 - stored graph content is not rewritten when runtime bindings are derived.
 - authored endpoint values may remain in graph content, but runtime-owned bindings define the active session descriptor when supported stream metadata is present.
-- invalid supported stream metadata fails start or restart explicitly.
+- invalid supported stream metadata fails start or restart with 409 and the error code `graph_refused`.
 - a stream route of a session whose graph is ending by itself returns a conflict error.
+- a stream route with an unknown stream id, or with the route of the other transport, answers 404 with the error code `stream_not_found`.
 - sessions without supported stream metadata omit `streams`.
 
 ## Live Block Settings

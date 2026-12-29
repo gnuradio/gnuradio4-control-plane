@@ -19,7 +19,7 @@ domain::BlockDescriptor BlockCatalogService::get(const std::string& id) const {
     const auto& catalog = cached_catalog();
     const auto it = catalog.exact_blocks.find(id);
     if (it == catalog.exact_blocks.end()) {
-        throw NotFoundError("block not found: " + id);
+        throw NotFoundError("block_not_found", "block not found: " + id);
     }
     return it->second;
 }

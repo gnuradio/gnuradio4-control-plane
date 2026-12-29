@@ -272,7 +272,7 @@ TEST_F(SessionServiceTest, FetchHttpStreamDoesNotRetryNonTransientRuntimeFailure
     const auto created = service.create("demo", "graph");
     service.start(created.id);
     runtime.actions.clear();
-    runtime.fail_on("fetch_http_stream", "stream not found in active runtime resources: series0");
+    runtime.fail_on("fetch_http_stream", "the stream endpoint sent a malformed reply");
 
     EXPECT_THROW(service.fetch_http_stream(created.id, "series0"), gr4cp::app::RuntimeError);
     EXPECT_EQ(runtime.actions, (std::vector<std::string>{"fetch_http_stream"}));
