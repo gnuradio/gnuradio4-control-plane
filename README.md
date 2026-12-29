@@ -27,7 +27,7 @@ The service is not a multi-tenant platform, graph editor, diagnostics system, pl
 
 - CMake 3.25 or newer
 - C++23 compiler
-- [GNU Radio 4 Core #291](https://github.com/gnuradio/gnuradio4-core/pull/291) with registered type declarations and the port schema from [Core #285](https://github.com/gnuradio/gnuradio4-core/pull/285)
+- [GNU Radio 4 Core #291](https://github.com/gnuradio/gnuradio4-core/pull/291) with registered type declarations and the port schema
 - [Blocks #255](https://github.com/gnuradio/gnuradio4-blocks/pull/255) and plugins rebuilt with the same Core SDK
 - Boost headers (Asio, Beast)
 - nlohmann-json
@@ -318,7 +318,12 @@ if observation sees a placeholder such as zero or an empty string.
 
 Port lists follow declaration order. A fixed array has a `fixed_extent` and uses
 indexed endpoints such as `in#0`. A dynamic collection can name its
-`size_parameter`. Only an observation supplies `current_port_count`. Observing a block
+`size_parameter`. Its inclusive bounds are `min_port_count` and `max_port_count` when
+declared. With `count_source` set to `setting`, `expected_port_count` predicts the count
+from a declared default. An unowned collection has source `unknown` until observation
+provides a `snapshot`. Missing counts are unknown and zero means empty.
+Schema version 1 also carries `collection_kind`, `port_kind`, `is_optional` and
+`is_synchronous`. Only an observation supplies `current_port_count`. Observing a block
 adds counts by name and direction, retaining declared types, order and extents
 even when a collection has no members. Ports without a declaration schema
 use the observed instance instead.
@@ -337,7 +342,7 @@ or `visible`. Categories follow the registered namespace. Clients own grouping a
 display. The session reserves block names for routing.
 
 Use plugin ABI 20 for the host and every plugin. Core #291 adds `describeBlock`
-and the port schema. ABI 19 lacks this interface. Pin the native and WebAssembly
+and the port schema. Pin the native and WebAssembly
 Blocks SDKs to builds of the same Core revision and rebuild the server and all
 plugins in clean prefixes before switching SDKs.
 

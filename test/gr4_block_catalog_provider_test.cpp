@@ -239,7 +239,8 @@ struct SchemaFixture : gr::Block<SchemaFixture> {
     std::array<gr::PortIn<float>, 1> one;
     std::array<gr::PortIn<float>, 3> three;
     std::vector<gr::PortOut<std::uint32_t, gr::Async>> empty;
-    GR_MAKE_REFLECTABLE(SchemaFixture, zero, one, three, empty);
+    gr::PortOut<gr::pmt::Value::Map> records;
+    GR_MAKE_REFLECTABLE(SchemaFixture, zero, one, three, empty, records);
 
     gr::work::Status processBulk(auto&&...) { return gr::work::Status::OK; }
 };
@@ -258,10 +259,15 @@ TEST(Gr4BlockCatalogProviderTest, DeclaredCollectionsKeepOrderExtentAndElementTy
     EXPECT_EQ(block.inputs[1].fixed_extent, 1);
     EXPECT_EQ(block.inputs[2].name, "three");
     EXPECT_EQ(block.inputs[2].fixed_extent, 3);
-    ASSERT_EQ(block.outputs.size(), 1U);
+    ASSERT_EQ(block.outputs.size(), 2U);
+    EXPECT_FALSE(block.outputs.back().type.empty());
+    EXPECT_EQ(block.outputs.back().type.find("> >"), std::string::npos);
     EXPECT_EQ(block.outputs.front().type, "uint32");
     EXPECT_FALSE(block.outputs.front().fixed_extent);
     EXPECT_FALSE(block.outputs.front().current_port_count);
+    EXPECT_FALSE(block.outputs.front().expected_port_count);
+    EXPECT_EQ(block.outputs.front().count_source, "unknown");
+    EXPECT_EQ(block.outputs.front().is_synchronous, false);
 
     auto observed = provider.observeDefaultInstance(block.id);
     ASSERT_EQ(observed.inputs.size(), block.inputs.size());
@@ -278,7 +284,34 @@ TEST(Gr4BlockCatalogProviderTest, DeclaredCollectionsKeepOrderExtentAndElementTy
     EXPECT_EQ(output.cardinality_kind, gr4cp::domain::BlockPortCardinalityKind::Dynamic);
     EXPECT_FALSE(output.fixed_extent);
     EXPECT_EQ(output.current_port_count, 0);
+    EXPECT_EQ(output.count_source, "snapshot");
     EXPECT_EQ(provider.list().at(0), block);
+}
+
+TEST(Gr4BlockCatalogProviderTest, SelectorPredictsZeroWithoutClaimingAnObservation) {
+    gr4cp::catalog::Gr4BlockCatalogProvider provider(gr4cp::test::plugin_loader());
+    const auto catalog = provider.list();
+    const auto id = "gr::blocks::basic::Selector<float32>";
+    const auto selector = std::ranges::find(catalog, id, &gr4cp::domain::BlockDescriptor::id);
+    ASSERT_NE(selector, catalog.end());
+    const auto observed = provider.observeDefaultInstance(id);
+    const auto check = [](const auto& ports, const auto& actual, const std::string& name) {
+        const auto port = std::ranges::find(ports, name, &gr4cp::domain::BlockPortDescriptor::name);
+        ASSERT_NE(port, ports.end());
+        EXPECT_EQ(port->type, "float32");
+        EXPECT_EQ(port->size_parameter, "n_" + name);
+        EXPECT_EQ(port->count_source, "setting");
+        EXPECT_FALSE(port->min_port_count);
+        EXPECT_EQ(port->max_port_count, 32);
+        EXPECT_FALSE(port->current_port_count);
+        EXPECT_EQ(port->expected_port_count, 0);
+        auto copy = actual.at(port - ports.begin());
+        EXPECT_EQ(copy.current_port_count, 0);
+        copy.current_port_count.reset();
+        EXPECT_EQ(copy, *port);
+    };
+    check(selector->inputs, observed.inputs, "inputs");
+    check(selector->outputs, observed.outputs, "outputs");
 }
 
 TEST(Gr4BlockCatalogProviderTest, DynamicPortCollectionsExposeCollectionMetadata) {
@@ -292,6 +325,9 @@ TEST(Gr4BlockCatalogProviderTest, DynamicPortCollectionsExposeCollectionMetadata
     EXPECT_EQ(add->inputs.front().type, "float32");
     EXPECT_EQ(add->inputs.front().size_parameter, "n_inputs");
     EXPECT_FALSE(add->inputs.front().current_port_count);
+    EXPECT_EQ(add->inputs.front().expected_port_count, 1);
+    EXPECT_EQ(add->inputs.front().min_port_count, 1);
+    EXPECT_EQ(add->inputs.front().max_port_count, 32);
     ASSERT_EQ(add->outputs.size(), 1U);
     EXPECT_EQ(add->outputs.front().name, "out");
 

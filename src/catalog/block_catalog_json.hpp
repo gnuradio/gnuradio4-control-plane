@@ -18,10 +18,17 @@ inline nlohmann::json block_port_to_json(const domain::BlockPortDescriptor& port
             body[key] = *field;
         }
     };
+    put("schema_version", port.schema_version);
+    put("collection_kind", port.collection_kind);
     put("fixed_extent", port.fixed_extent);
+    put("port_kind", port.port_kind);
+    put("is_optional", port.is_optional);
+    put("is_synchronous", port.is_synchronous);
     put("current_port_count", port.current_port_count);
+    put("expected_port_count", port.expected_port_count);
     put("min_port_count", port.min_port_count);
     put("max_port_count", port.max_port_count);
+    put("count_source", port.count_source);
     put("size_parameter", port.size_parameter);
     return body;
 }
