@@ -218,6 +218,8 @@ std::optional<domain::BlockPortCardinalityKind> cardinality_kind_from_string(std
 
 #endif  // GR4CP_REFLECT_IN_WORKER
 
+using Constraint = domain::BlockParameterConstraint;
+
 // Catalog counts are nonnegative ints. Adjust an open integer endpoint only when
 // the inclusive result fits, including an excluded upper bound of INT_MAX + 1.
 std::optional<int> count_value(const gr::property_map& meta, const std::string& key, int open_adjustment = 0) {
@@ -314,32 +316,55 @@ void resolve_collection_counts(domain::BlockDescriptor& block, const gr::propert
         port->max_port_count = upper;
         if (parameter->runtime_default) continue;
         const auto count = count_value(meta, key + "::default");
-        if (count && (!lower || *count >= *lower) && (!upper || *count <= *upper)) {
+        if (count && (!lower || *count >= *lower) && (!upper || *count <= *upper) &&
+            (!parameter->one_of || std::ranges::contains(*parameter->one_of, Constraint(*count)))) {
             port->expected_port_count = count;
         }
     }
 }
 
-domain::BlockParameterDefault parameter_default_value(const gr::pmt::Value& value) {
-    domain::BlockParameterDefault result = nullptr;
-    gr::pmt::ValueVisitor([&result](const auto& item) {
+template<typename T>
+std::optional<Constraint> constraint_scalar(const T& item) {
+    if constexpr (std::same_as<T, bool>) {
+        return item;
+    } else if constexpr (std::integral<T>) {
+        // Preserve integers outside the exact JSON/JavaScript range as decimal strings.
+        constexpr std::int64_t safe = (std::int64_t{1} << 53) - 1;
+        if (std::cmp_less(item, -safe) || std::cmp_greater(item, safe)) {
+            return std::to_string(item);
+        }
+        return static_cast<std::int64_t>(item);
+    } else if constexpr (std::floating_point<T>) {
+        if (std::isfinite(item)) return static_cast<double>(item);
+    } else if constexpr (std::convertible_to<T, std::string_view>) {
+        return std::string(item);
+    }
+    return std::nullopt;
+}
+
+std::optional<Constraint> constraint_value(const gr::pmt::Value& value) {
+    std::optional<Constraint> result;
+    gr::pmt::ValueVisitor([&](const auto& item) { result = constraint_scalar(item); }).visit(value);
+    return result;
+}
+
+std::optional<std::vector<Constraint>> constraint_choices(const gr::pmt::Value& value) {
+    std::optional<std::vector<Constraint>> result;
+    gr::pmt::ValueVisitor([&](const auto& item) {
         using T = std::decay_t<decltype(item)>;
-        if constexpr (std::same_as<T, bool>) {
-            result = item;
-        } else if constexpr (std::integral<T> && !std::same_as<T, bool>) {
-            if constexpr (std::signed_integral<T>) {
-                if (item >= std::numeric_limits<int>::min() && item <= std::numeric_limits<int>::max()) {
-                    result = static_cast<int>(item);
+        if constexpr (gr::is_tensor<T>) {
+            std::vector<Constraint> choices;
+            for (const auto& entry : item) {
+                std::optional<Constraint> choice;
+                if constexpr (std::same_as<typename T::value_type, gr::pmt::Value>) {
+                    choice = constraint_value(entry);
+                } else {
+                    choice = constraint_scalar(entry);
                 }
-            } else if (item <= static_cast<T>(std::numeric_limits<int>::max())) {
-                result = static_cast<int>(item);
+                if (!choice) return; // Never publish a partial list.
+                choices.push_back(std::move(*choice));
             }
-        } else if constexpr (std::floating_point<T>) {
-            result = static_cast<double>(item);
-        } else if constexpr (std::same_as<T, std::pmr::string> || std::same_as<T, std::string>) {
-            result = std::string(item);
-        } else if constexpr (std::same_as<T, std::string_view>) {
-            result = std::string(item);
+            result = std::move(choices);
         }
     }).visit(value);
     return result;
@@ -371,40 +396,68 @@ std::string normalized_type(std::string_view declared) {
     return type.empty() ? "value" : std::string(type);
 }
 
+template<typename T>
+const T* schema_field(const gr::property_map& map, std::string_view key) {
+    const auto it = map.find(key);
+    return it == map.end() ? nullptr : it->second.get_if<T>();
+}
+
 std::vector<domain::BlockParameterDescriptor> to_parameters(const gr::property_map& declarations,
-                                                            const gr::property_map& defaults = {},
+                                                            const gr::property_map& held = {},
                                                             const std::set<std::string>* writable = nullptr) {
     std::set<std::string> names;
     for (const auto& [key, _] : declarations) {
         const std::string_view name(key);
         if (name.ends_with("::type")) names.emplace(name.substr(0, name.size() - 6));
     }
-    for (const auto& [key, _] : defaults) names.emplace(key);
+    for (const auto& [key, _] : held) names.emplace(key);
+    if (writable) names.insert(writable->begin(), writable->end());
 
     std::vector<domain::BlockParameterDescriptor> descriptors;
+    descriptors.reserve(names.size());
     for (const auto& name : names) {
-        const auto& values = writable ? defaults : declarations;
-        const auto value = values.find(writable ? name : name + "::default");
-        const auto declared = parameter_meta_string(declarations, name, "::type");
-        const bool available = value != values.end();
-        const auto marker = declarations.find(name + "::runtime_default");
-        const bool runtime_default = marker != declarations.end() && marker->second.value_or(false);
-        domain::BlockParameterDescriptor descriptor(
-            name,
-            available ? parameter_type_name(value->second) : normalized_type(declared.value_or("")),
-            false,
-            available && !runtime_default ? parameter_default_value(value->second) : domain::BlockParameterDefault(nullptr),
-            parameter_summary(declarations, name));
-        descriptor.runtime_default = runtime_default;
-        descriptor.runtime_mutability = parameter_runtime_mutability(name);
-        if (!descriptor.runtime_mutability && (parameter_meta_string(declarations, name, "::access") == "read_only" ||
-                                                (writable && !writable->contains(name)))) {
-            descriptor.runtime_mutability = "read_only";
+        auto& parameter = descriptors.emplace_back();
+        parameter.name = name;
+        parameter.declared_type = parameter_meta_string(declarations, name, "::type");
+        if (const auto* flag = schema_field<bool>(declarations, name + "::runtime_default")) {
+            parameter.runtime_default = *flag;
         }
-        if (available) descriptor.value_kind = parameter_value_kind(value->second);
-        descriptor.enum_choices = parameter_enum_choices(declarations, name);
-        descriptor.enum_type = parameter_enum_type(declarations, name);
-        descriptors.push_back(std::move(descriptor));
+        const auto declared = declarations.find(name + "::default");
+        const auto observed = held.find(name);
+        if (declared != declarations.end() && !parameter.runtime_default) {
+            parameter.default_value = runtime::pmt_value_to_json(declared->second);
+        }
+        if (observed != held.end()) {
+            parameter.observed_value = runtime::pmt_value_to_json(observed->second);
+        }
+        const auto* sample = declared != declarations.end() ? &declared->second :
+                             observed != held.end() ? &observed->second : nullptr;
+        parameter.type = sample ? parameter_type_name(*sample) : normalized_type(parameter.declared_type.value_or(""));
+        if (sample) parameter.value_kind = parameter_value_kind(*sample);
+        parameter.summary = parameter_summary(declarations, name);
+        parameter.runtime_mutability = parameter_runtime_mutability(name);
+        if (!parameter.runtime_mutability && (parameter_meta_string(declarations, name, "::access") == "read_only" ||
+                                               (writable && !writable->contains(name)))) {
+            parameter.runtime_mutability = "read_only";
+        }
+        parameter.update_policy = parameter_meta_string(declarations, name, "::update_policy");
+        parameter.enum_choices = parameter_enum_choices(declarations, name);
+        parameter.enum_type = parameter_enum_type(declarations, name);
+        parameter.unit = parameter_meta_string(declarations, name, "::unit");
+        parameter.limits = parameter_meta_string(declarations, name, "::limits");
+        const auto bound = [&](const std::string& key, auto& endpoint, auto& excluded) {
+            if (const auto it = declarations.find(key); it != declarations.end()) {
+                endpoint = constraint_value(it->second);
+                if (const auto* flag = schema_field<bool>(declarations, key + "_excluded"); endpoint && flag) {
+                    excluded = *flag;
+                }
+            }
+        };
+        bound(name + "::minimum", parameter.minimum, parameter.minimum_excluded);
+        bound(name + "::maximum", parameter.maximum, parameter.maximum_excluded);
+        if (const auto it = declarations.find(name + "::one_of"); it != declarations.end()) {
+            parameter.one_of = constraint_choices(it->second);
+        }
     }
     return descriptors;
 }
@@ -413,12 +466,6 @@ gr::RegisteredTypeDescription registered_type(gr::PluginLoader& loader, const st
     auto type = loader.describeBlock(id);
     if (!type || !type->declarations) throw CatalogLoadError("no declarations for registered block: " + id);
     return std::move(*type);
-}
-
-template<typename T>
-const T* schema_field(const gr::property_map& map, std::string_view key) {
-    const auto it = map.find(key);
-    return it == map.end() ? nullptr : it->second.get_if<T>();
 }
 
 // Only the producer knows the element type of an empty collection. Never
@@ -570,6 +617,19 @@ domain::BlockPortDescriptor parse_port_descriptor(const nlohmann::json& value) {
     return port;
 }
 
+Constraint parse_constraint(const nlohmann::json& value) {
+    if (value.is_boolean()) return value.get<bool>();
+    if (value.is_number_integer()) return value.get<std::int64_t>();
+    if (value.is_number_float()) return value.get<double>();
+    return value.get<std::string>();
+}
+
+std::vector<Constraint> parse_choices(const nlohmann::json& values) {
+    std::vector<Constraint> result;
+    for (const auto& item : values) result.push_back(parse_constraint(item));
+    return result;
+}
+
 domain::BlockParameterDescriptor parse_parameter_descriptor(const nlohmann::json& value) {
     domain::BlockParameterDescriptor parameter(
         value.at("name").get<std::string>(),
@@ -587,6 +647,16 @@ domain::BlockParameterDescriptor parse_parameter_descriptor(const nlohmann::json
     read("value_kind", parameter.value_kind);
     read("enum_choices", parameter.enum_choices);
     read("enum_type", parameter.enum_type);
+    read("observed_value", parameter.observed_value);
+    read("declared_type", parameter.declared_type);
+    read("update_policy", parameter.update_policy);
+    read("unit", parameter.unit);
+    read("limits", parameter.limits);
+    read("minimum_excluded", parameter.minimum_excluded);
+    read("maximum_excluded", parameter.maximum_excluded);
+    if (value.contains("minimum")) parameter.minimum = parse_constraint(value.at("minimum"));
+    if (value.contains("maximum")) parameter.maximum = parse_constraint(value.at("maximum"));
+    if (value.contains("one_of")) parameter.one_of = parse_choices(value.at("one_of"));
     return parameter;
 }
 
