@@ -31,12 +31,16 @@ Json schedulers_to_json(const std::vector<domain::SchedulerDescriptor>& schedule
 }
 
 Json block_settings_update_to_json(const app::BlockSettingsUpdateResult& result) {
-    return Json{
+    Json receipt{
         {"session_id", result.session_id},
         {"block", result.block},
         {"applied_via", result.applied_via},
         {"accepted", result.accepted},
     };
+    if (result.execution_id) {
+        receipt["execution_id"] = *result.execution_id;
+    }
+    return receipt;
 }
 
 WasmResponse json_response(const Json& body, const int status = 200) {
@@ -117,13 +121,19 @@ Json parse_json_body(const std::string& body) {
 
 runtime::BlockSettingsMode parse_settings_mode(const QueryParams& params) {
     const auto mode = params.value("mode");
+    if (mode == "conditional") {
+        if (params.value("execution_id").empty()) {
+            throw app::ValidationError("conditional settings require execution_id");
+        }
+        return runtime::BlockSettingsMode::Staged;
+    }
     if (mode.empty() || mode == "staged") {
         return runtime::BlockSettingsMode::Staged;
     }
     if (mode == "immediate") {
         return runtime::BlockSettingsMode::Immediate;
     }
-    throw app::ValidationError("mode must be 'staged' or 'immediate'");
+    throw app::ValidationError("mode must be 'staged', 'conditional' or 'immediate'");
 }
 
 std::string get_required_grc(const Json& body) {
@@ -322,7 +332,8 @@ WasmResponse WasmApi::dispatch(const std::string& method, const std::string& tar
                 const auto result = block_settings_service_.update(matches[1].str(),
                                                                    decode_percent_encoded(matches[2].str()),
                                                                    parse_json_body(body),
-                                                                   parse_settings_mode(params));
+                                                                   parse_settings_mode(params),
+                                                                   params.value("execution_id"));
                 return json_response(block_settings_update_to_json(result));
             }
         } else if (method == "DELETE") {

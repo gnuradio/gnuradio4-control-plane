@@ -1,0 +1,7 @@
+# Conditional staging
+
+Use POST /sessions/{id}/blocks/{unique_name}/settings?mode=conditional&execution_id={id-from-running-session} with the normal settings JSON object. HTTP and the embedded API accept the same query. Missing identity returns 400. A stopped session or a different run returns 409. A missing session returns 404. A successful conditional response includes the execution_id observed under the mutation reservation. It identifies the execution that accepted staging. It carries no guarantee that this execution is still current at delivery. Discard results belonging to an expired local binding. A host talking to an older conditional service must recheck the session if the receipt lacks execution_id. Unconditional responses keep the previous shape. Read the running block to observe its current values.
+
+The application service reserves the same per-session lifecycle phase used for runtime observation through the write. A restart waits for an already reserved call. A request delivered after replacement sees the replacement identity and fails before dispatch. The service releases its global lock during runtime access. The runtime can still refuse a setting or finish spontaneously.
+
+Conditional mode deliberately has its own mode value so a previous server rejects the request. Existing staged and immediate clients can still perform unconditional writes. Independent clients have no revision precondition within a run. Readback can show a later writer. A staged value has no guaranteed application time.

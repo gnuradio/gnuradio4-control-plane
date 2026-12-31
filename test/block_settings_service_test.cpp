@@ -76,6 +76,9 @@ class BlockSettingsServiceTest : public ::testing::Test {
 protected:
     gr4cp::domain::Session create_session(gr4cp::domain::SessionState state) {
         auto session = service_api.create("demo", "graph");
+        if (state == gr4cp::domain::SessionState::Running) {
+            return service_api.start(session.id);
+        }
         session.state = state;
         repository.update(session);
         return *repository.get(session.id);
@@ -86,6 +89,21 @@ protected:
     gr4cp::app::SessionService service_api{repository, runtime};
     gr4cp::app::BlockSettingsService service{service_api, runtime};
 };
+
+TEST_F(BlockSettingsServiceTest, QueuedWriteRefusedAfterRestart) {
+    const auto original = create_session(gr4cp::domain::SessionState::Running);
+    const auto delayed = [&] {
+        return service.update(original.id, "target", {{"frequency", 777.0}},
+                              gr4cp::runtime::BlockSettingsMode::Staged, original.execution_id.value());
+    };
+    const auto replacement = service_api.restart(original.id);
+    ASSERT_NE(original.execution_id, replacement.execution_id);
+    EXPECT_THROW(delayed(), gr4cp::app::InvalidStateError);
+    EXPECT_TRUE(runtime.last_patch.empty());
+    EXPECT_TRUE(service.update(original.id, "target", {{"frequency", 440.0}},
+                               gr4cp::runtime::BlockSettingsMode::Staged, replacement.execution_id.value()).accepted);
+    EXPECT_EQ(runtime.last_patch.at("frequency").value_or(0.0), 440.0);
+}
 
 TEST_F(BlockSettingsServiceTest, UpdateUsesRuntimePatchAndStagedModeByDefault) {
     const auto session = create_session(gr4cp::domain::SessionState::Running);
