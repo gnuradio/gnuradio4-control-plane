@@ -1,5 +1,6 @@
 #pragma once
 
+#include <optional>
 #include <string>
 
 #include <nlohmann/json.hpp>
@@ -15,6 +16,7 @@ struct BlockSettingsUpdateResult {
     std::string block;
     std::string applied_via;
     bool accepted{true};
+    std::optional<std::string> execution_id;
 };
 
 class BlockSettingsService {
@@ -28,12 +30,11 @@ public:
     BlockSettingsUpdateResult update(const std::string& session_id,
                                      const std::string& block_unique_name,
                                      const Json& patch,
-                                     runtime::BlockSettingsMode mode);
+                                     runtime::BlockSettingsMode mode,
+                                     const std::string& expected_execution = {});
     Json get(const std::string& session_id, const std::string& block_unique_name);
 
 private:
-    domain::Session load_running_session_or_throw(const std::string& session_id);
-
     static gr::property_map json_to_property_map(const Json& value);
     static gr::pmt::Value json_to_pmt_value(const Json& value);
 

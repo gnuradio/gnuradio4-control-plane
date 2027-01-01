@@ -66,6 +66,7 @@ public:
                             const gr::property_map&,
                             gr4cp::runtime::BlockSettingsMode) override {
         record("set_block_settings");
+        if (on_write) on_write();
     }
 
     gr::property_map get_block_settings(const gr4cp::domain::Session&, const std::string&) override {
@@ -73,6 +74,7 @@ public:
         return {};
     }
 
+    std::function<void()> on_write;
     std::function<void()> on_observe;
     gr4cp::runtime::RunObservation observe(const gr4cp::domain::Session&) override {
         if (on_observe) on_observe();
@@ -489,6 +491,48 @@ TEST_F(SessionServiceTest, FailedPrepareAndRestartClearThePreviousExecutionIdent
         EXPECT_THROW(service.restart(created.id), gr4cp::app::RuntimeError);
         EXPECT_FALSE(service.get(created.id).execution_id.has_value());
     }
+}
+
+TEST_F(SessionServiceTest, RejectedMutationReleasesWaitingRestartAndDoesNotBlockOtherSessions) {
+    using gr4cp::runtime::BlockSettingsMode;
+    const auto run = service.start(service.create("live", "graph").id);
+    const auto peer = service.create("peer", "graph");
+    ASSERT_TRUE(run.execution_id.has_value());
+    std::promise<void> entered, release;
+    auto proceed = release.get_future().share();
+    runtime.on_write = [&] {
+        entered.set_value();
+        proceed.wait();
+        throw std::runtime_error("mutation refused");
+    };
+    const auto write = [&] {
+        service.set_block_settings(run.id, "gain", {}, BlockSettingsMode::Staged, *run.execution_id);
+    };
+    auto operation = std::async(std::launch::async, write);
+    const auto reached = entered.get_future().wait_for(std::chrono::seconds(2));
+    auto restart = std::async(std::launch::async, [&] { return service.restart(run.id); });
+    auto unrelated = std::async(std::launch::async, [&] { return service.get(peer.id); });
+    const auto progressed = unrelated.wait_for(std::chrono::seconds(1));
+    const auto restarted = restart.wait_for(std::chrono::milliseconds(30));
+    release.set_value();
+    EXPECT_EQ(reached, std::future_status::ready);
+    EXPECT_EQ(progressed, std::future_status::ready);
+    EXPECT_EQ(restarted, std::future_status::timeout);
+    EXPECT_THROW(operation.get(), std::runtime_error);
+    EXPECT_NE(restart.get().execution_id, run.execution_id);
+    runtime.on_write = {};
+    EXPECT_THROW(write(), gr4cp::app::InvalidStateError);
+    EXPECT_EQ(service.stop(run.id).state, gr4cp::domain::SessionState::Stopped);
+}
+
+TEST_F(SessionServiceTest, AnObservationFailureDoesNotLeaveTheSessionReserved) {
+    const auto created = service.create("capture", "graph");
+    const auto started = service.start(created.id);
+    runtime.on_observe = [] { throw std::runtime_error("observation failed"); };
+    EXPECT_THROW(service.get(created.id), std::runtime_error);
+    runtime.on_observe = {};
+    EXPECT_EQ(service.get(created.id).execution_id, started.execution_id);
+    EXPECT_EQ(service.stop(created.id).state, gr4cp::domain::SessionState::Stopped);
 }
 
 TEST_F(SessionServiceTest, CompletionCaptureAllowsOtherSessionsAndSerializesTheSameSession) {

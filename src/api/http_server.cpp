@@ -55,12 +55,16 @@ Json schedulers_to_json(const std::vector<domain::SchedulerDescriptor>& schedule
 }
 
 Json block_settings_update_to_json(const app::BlockSettingsUpdateResult& result) {
-    return Json{
+    Json receipt{
         {"session_id", result.session_id},
         {"block", result.block},
         {"applied_via", result.applied_via},
         {"accepted", result.accepted},
     };
+    if (result.execution_id) {
+        receipt["execution_id"] = *result.execution_id;
+    }
+    return receipt;
 }
 
 void set_json_response(httplib::Response& response, const Json& body, const int status = 200) {
@@ -106,13 +110,19 @@ app::BlockSettingsService::Json parse_settings_body(const httplib::Request& requ
 
 runtime::BlockSettingsMode parse_settings_mode(const httplib::Request& request) {
     const auto mode = request.get_param_value("mode");
+    if (mode == "conditional") {
+        if (request.get_param_value("execution_id").empty()) {
+            throw app::ValidationError("conditional settings require execution_id");
+        }
+        return runtime::BlockSettingsMode::Staged;
+    }
     if (mode.empty() || mode == "staged") {
         return runtime::BlockSettingsMode::Staged;
     }
     if (mode == "immediate") {
         return runtime::BlockSettingsMode::Immediate;
     }
-    throw app::ValidationError("mode must be 'staged' or 'immediate'");
+    throw app::ValidationError("mode must be 'staged', 'conditional' or 'immediate'");
 }
 
 std::string get_required_grc(const Json& body) {
@@ -369,7 +379,8 @@ void register_routes(httplib::Server& server,
                             session_id,
                             block_unique_name,
                             parse_settings_body(request),
-                            parse_settings_mode(request));
+                            parse_settings_mode(request),
+                            request.get_param_value("execution_id"));
                         set_json_response(response, block_settings_update_to_json(result));
                     });
                 });

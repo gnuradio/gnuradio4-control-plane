@@ -51,6 +51,9 @@ public:
                            std::optional<std::string> scheduler_alias = std::nullopt);
     std::vector<domain::Session> list();
     domain::Session get(const std::string& id);
+    std::optional<std::string> set_block_settings(const std::string& id, const std::string& block,
+                                                  const gr::property_map& patch, runtime::BlockSettingsMode mode,
+                                                  const std::string& expected_execution);
     domain::Session start(const std::string& id);
     domain::Session stop(const std::string& id);
     domain::Session restart(const std::string& id);

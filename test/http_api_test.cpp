@@ -3185,6 +3185,26 @@ TEST_F(HttpApiTest, DeleteSessionNotFoundReturns404) {
     EXPECT_FALSE(body["error"]["message"].get<std::string>().empty());
 }
 
+TEST_F(HttpApiTest, DelayedSettingsCannotReachReplacementExecution) {
+    const auto id = create_running_session();
+    const auto route = "/sessions/" + id;
+    const auto settings = route + "/blocks/sig0/settings?mode=conditional";
+    const auto old_run = parse_json(client->Get(route))["execution_id"].get<std::string>();
+    const auto delayed = settings + "&execution_id=" + old_run;
+    const auto replacement = parse_json(client->Post(route + "/restart", "", "application/json"));
+    const auto new_run = replacement.at("execution_id").get<std::string>();
+    ASSERT_NE(old_run, new_run);
+    EXPECT_EQ(client->Post(delayed, R"({"frequency":777})", "application/json")->status, 409);
+    EXPECT_EQ(client->Post(settings, R"({"frequency":777})", "application/json")->status, 400);
+    EXPECT_EQ(runtime_manager.set_calls, 0);
+    const auto receipt = client->Post(settings + "&execution_id=" + new_run, R"({"frequency":440})", "application/json");
+    ASSERT_TRUE(receipt);
+    ASSERT_EQ(receipt->status, 200);
+    EXPECT_EQ(parse_json(receipt).at("execution_id"), new_run);
+    EXPECT_EQ(runtime_manager.set_calls, 1);
+    EXPECT_EQ(runtime_manager.last_patch.at("frequency").value_or(std::int64_t{0}), 440);
+}
+
 TEST_F(HttpApiTest, PostBlockSettingsUsesStagedModeByDefault) {
     const auto id = create_running_session();
 
@@ -3198,6 +3218,7 @@ TEST_F(HttpApiTest, PostBlockSettingsUsesStagedModeByDefault) {
     EXPECT_EQ(body["session_id"], id);
     EXPECT_EQ(body["block"], "sig0");
     EXPECT_EQ(body["applied_via"], "staged_settings");
+    EXPECT_FALSE(body.contains("execution_id"));
     EXPECT_EQ(body["accepted"], true);
     EXPECT_EQ(runtime_manager.last_mode, gr4cp::runtime::BlockSettingsMode::Staged);
     EXPECT_EQ(runtime_manager.set_calls, 1);

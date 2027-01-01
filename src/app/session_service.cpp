@@ -118,6 +118,38 @@ domain::Session SessionService::get(const std::string& id) {
     return observe_locked(load_or_throw(id), ended_runs, lock);
 }
 
+std::optional<std::string> SessionService::set_block_settings(const std::string& id, const std::string& block,
+                                                              const gr::property_map& patch, runtime::BlockSettingsMode mode,
+                                                              const std::string& expected_execution) {
+    std::vector<std::shared_ptr<void>> ended_runs;
+    std::unique_lock lock(mutex_);
+    const auto session = observe_locked(load_or_throw(id), ended_runs, lock);
+    if (session.state != domain::SessionState::Running || phase_for_locked(session) != InternalLifecyclePhase::Running) {
+        throw InvalidStateError("session not running: " + id);
+    }
+    if (!expected_execution.empty() && session.execution_id != expected_execution) {
+        throw InvalidStateError("execution changed: " + id);
+    }
+
+    // Keep this session reserved through the actual mutation. Stop, restart and removal
+    // wait in observe_locked, while unrelated sessions can still make progress.
+    phases_[id] = InternalLifecyclePhase::Observing;
+    lock.unlock();
+    try {
+        runtime_manager_.set_block_settings(session, block, patch, mode);
+    } catch (...) {
+        lock.lock();
+        phases_[id] = InternalLifecyclePhase::Running;
+        observation_finished_.notify_all();
+        throw;
+    }
+    lock.lock();
+    phases_[id] = InternalLifecyclePhase::Running;
+    observation_finished_.notify_all();
+    // Identify the run held across the mutation, even if a waiting restart wins next.
+    return session.execution_id;
+}
+
 domain::Session SessionService::start(const std::string& id) {
     auto session = domain::Session{};
     std::vector<std::shared_ptr<void>> ended_runs;

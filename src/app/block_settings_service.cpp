@@ -18,12 +18,17 @@ BlockSettingsService::BlockSettingsService(SessionService& sessions, runtime::Ru
 BlockSettingsUpdateResult BlockSettingsService::update(const std::string& session_id,
                                                        const std::string& block_unique_name,
                                                        const Json& patch,
-                                                       runtime::BlockSettingsMode mode) {
-    const auto session = load_running_session_or_throw(session_id);
+                                                       runtime::BlockSettingsMode mode,
+                                                       const std::string& expected_execution) {
     const auto property_map = json_to_property_map(patch);
 
+    std::optional<std::string> target;
     try {
-        runtime_manager_.set_block_settings(session, block_unique_name, property_map, mode);
+        target = sessions_.set_block_settings(session_id, block_unique_name, property_map, mode, expected_execution);
+    } catch (const InvalidStateError&) {
+        throw;
+    } catch (const NotFoundError&) {
+        throw;
     } catch (const runtime::BlockNotFoundError& error) {
         throw NotFoundError(error.what());
     } catch (const runtime::SessionNotRunningError& error) {
@@ -35,10 +40,11 @@ BlockSettingsUpdateResult BlockSettingsService::update(const std::string& sessio
     }
 
     return BlockSettingsUpdateResult{
-        .session_id = session.id,
+        .session_id = session_id,
         .block = block_unique_name,
         .applied_via = std::string(runtime::to_string(mode)),
         .accepted = true,
+        .execution_id = expected_execution.empty() ? std::nullopt : target,
     };
 }
 
@@ -55,14 +61,6 @@ BlockSettingsService::Json BlockSettingsService::get(const std::string& session_
     } catch (const std::exception& error) {
         throw RuntimeError(error.what());
     }
-}
-
-domain::Session BlockSettingsService::load_running_session_or_throw(const std::string& session_id) {
-    auto session = sessions_.get(session_id);
-    if (session.state != domain::SessionState::Running) {
-        throw InvalidStateError("session not running: " + session_id);
-    }
-    return session;
 }
 
 gr::property_map BlockSettingsService::json_to_property_map(const Json& value) {
