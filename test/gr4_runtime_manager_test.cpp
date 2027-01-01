@@ -14,6 +14,9 @@
 
 #include <gtest/gtest.h>
 
+#ifdef __APPLE__
+#include <crt_externs.h>
+#endif
 #include <unistd.h>
 
 #include <algorithm>
@@ -124,7 +127,12 @@ constexpr std::string_view kStudioWaterfallSinkId = "gr::studio::StudioWaterfall
 
 std::vector<std::string> process_environment() {
     std::vector<std::string> entries;
-    for (char** entry = environ; *entry != nullptr; ++entry) {
+#ifdef __APPLE__
+    char** entry = *_NSGetEnviron();
+#else
+    char** entry = environ;
+#endif
+    for (; *entry != nullptr; ++entry) {
         entries.emplace_back(*entry);
     }
     std::ranges::sort(entries);
